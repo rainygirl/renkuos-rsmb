@@ -61,6 +61,12 @@ FuseSMB (`fusesmb_haiku`) は、RenkuOS/HaikuOS で共有フォルダーを開�
 5. 終わるとデスクトップに **R SMB** のアイコンが現れます。ダブルクリックすると
    ネットワーク上のコンピューターが表示されます。
 
+または 1 行のコマンドでも入れられます。アーキテクチャに合うリポジトリを自動で選びます ([説明](https://github.com/rainygirl/renkuos-rappmarket/blob/main/README.ja.md)):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/rainygirl/renkuos-rappmarket/main/install.sh | sh -s -- rsmb
+```
+
 ## ライセンス
 
 MIT。libsmb2 (GNU LGPL 2.1) と Haiku の一部 (MIT) を含みます。

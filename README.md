@@ -61,6 +61,12 @@ RenkuOS/HaikuOS.
 5. When it finishes, an **R SMB** icon appears on the Desktop. Double-click
    it to see the computers on your network.
 
+Or with one command, which picks the repository for the architecture by itself ([how it works](https://github.com/rainygirl/renkuos-rappmarket#install-with-one-command)):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/rainygirl/renkuos-rappmarket/main/install.sh | sh -s -- rsmb
+```
+
 ## License
 
 MIT. Includes libsmb2 (GNU LGPL 2.1) and parts of Haiku (MIT).
