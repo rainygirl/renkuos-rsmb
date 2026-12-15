@@ -67,6 +67,20 @@ Or with one command, which picks the repository for the architecture by itself (
 curl -fsSL https://raw.githubusercontent.com/rainygirl/renkuos-rappmarket/main/install.sh | sh -s -- rsmb
 ```
 
+## Staying connected
+
+The R SMB volume is mounted when you log in. After that, R SMB keeps an eye
+on the network: when Wi-Fi or a cable comes back, or the address changes, it
+connects the saved servers again by itself, without making Tracker wait. A
+server that cannot be reached is tried a few more times and then left alone
+until the network changes again. A notification appears only when a server
+that was connected cannot be reached again, or refuses the saved login.
+
+To leave a server out, open **Settings…** in Preferences > Network > R SMB,
+select the server, turn off **Connect at login and after network changes**
+and press **Save login**. Turning R SMB off there turns all of this off. What
+it did is written to `~/config/settings/RSMB-watch.log`.
+
 ## License
 
 MIT. Includes libsmb2 (GNU LGPL 2.1) and parts of Haiku (MIT).

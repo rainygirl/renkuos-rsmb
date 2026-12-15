@@ -1,5 +1,8 @@
-# Remount the R SMB volume at login, unless it was turned off in
-# Preferences > Network > R SMB.
-job x-vnd.R-SMB-restore {
-	launch /boot/system/apps/RSMB/RSMB --restore
+# Mount the R SMB volume at login and keep the saved shares connected when the
+# network changes (RSMB --watch; its log is ~/config/settings/RSMB-watch.log).
+# Turn it all off in Preferences > Network > R SMB, or one server at a time
+# with "Connect at login and after network changes" in R SMB settings.
+job x-vnd.R-SMB-watch {
+	launch /boot/system/apps/RSMB/RSMB --watch
+	no_safemode
 }

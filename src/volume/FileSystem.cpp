@@ -2,6 +2,7 @@
 #define FUSE_USE_VERSION 26
 #include <fuse.h>
 #include "Settings.h"
+#include "NetworkSignature.h"
 #include <smb2/smb2.h>
 #include <smb2/libsmb2.h>
 #include <algorithm>
@@ -90,6 +91,7 @@ std::mutex state, hostsLock;
 std::map<std::string, std::string> discovered; // shown name -> IPv4 address
 std::set<std::string> covered; // addresses of saved servers: those are listed once, under the saved name
 std::atomic<bool> stopping(false);
+std::atomic<bool> rescan(false);
 std::thread scanner;
 std::mutex sleepLock;
 std::condition_variable wake;
@@ -119,8 +121,48 @@ void Forget()
     attributes.clear();
 }
 ino_t settingsNode = 0;
+// After a network change every session is dead or soon will be: drop them all
+// at once rather than let each one fail on libsmb2's timeout, and look for
+// servers on the new network. Checked at most once a second, from Connect.
+void CheckNetwork()
+{
+    static std::mutex lock;
+    static bigtime_t checked = 0;
+    static std::string last;
+    static bool known = false;
+    {
+        std::lock_guard<std::mutex> l(lock);
+        bigtime_t now = system_time();
+        if (checked && now - checked < 1000000)
+            return;
+        checked = now;
+    }
+    std::string now = rsmb::NetworkSignature();
+    bool changed;
+    {
+        std::lock_guard<std::mutex> l(lock);
+        changed = known && now != last;
+        known = true;
+        last = now;
+    }
+    if (!changed)
+        return;
+    fprintf(stderr, "R SMB: the network changed; new sessions from here on\n");
+    fflush(stderr);
+    {
+        std::lock_guard<std::mutex> l(state);
+        connections.clear();
+        attributes.clear();
+    }
+    {
+        std::lock_guard<std::mutex> l(sleepLock);
+        rescan = true;
+    }
+    wake.notify_all();
+}
 std::shared_ptr<Connection> Connect(const Path& p)
 {
+    CheckNetwork();
     std::string key = p.host() + "/" + p.share();
     struct stat config { };
     stat(rsmb::ConfigPath().c_str(), &config); // Save() renames a new file: new inode
@@ -234,7 +276,8 @@ void ScanLoop()
         } catch (...) {
         }
         std::unique_lock<std::mutex> l(sleepLock);
-        wake.wait_for(l, std::chrono::seconds(60), [] { return stopping.load(); });
+        wake.wait_for(l, std::chrono::seconds(60), [] { return stopping.load() || rescan.load(); });
+        rescan = false;
     }
 }
 int GetAttr(const char* path, struct stat* st)

@@ -13,6 +13,7 @@ if [ ! -f /boot/system/lib/libuserlandfs_fuse.so ] && [ ! -f deps/userland-runti
 fi
 # Never replace a filesystem while it is mounted.
 installed=/boot/home/config/non-packaged/apps/RSMB/RSMB
+./RSMB --stop-watch || true
 if [ -x "$installed" ]; then "$installed" --unmount || true; fi
 if ./RSMB --is-mounted; then
     echo 'R SMB is in use. Close its files and Tracker windows, then install again.' >&2
@@ -54,13 +55,17 @@ for previous in 'R FileShare' 'Haiku SMB'; do
 done
 boot=/boot/home/config/settings/boot/UserBootscript
 mkdir -p "$(dirname "$boot")"
+# At login: mount, then keep the saved servers connected (RSMB --watch).
 if ! grep -F '# R SMB volume startup' "$boot" >/dev/null 2>&1; then
-    printf '\n# R SMB volume startup\n/boot/home/config/non-packaged/apps/RSMB/RSMB --restore &\n' >> "$boot"
+    printf '\n# R SMB volume startup\n/boot/home/config/non-packaged/apps/RSMB/RSMB --watch &\n' >> "$boot"
+elif grep -F 'apps/RSMB/RSMB --restore &' "$boot" >/dev/null 2>&1; then
+    sed 's#apps/RSMB/RSMB --restore &#apps/RSMB/RSMB --watch \&#' "$boot" > "$boot.new" && mv -f "$boot.new" "$boot"
 fi
 chmod +x "$boot"
 # Connect right away; Preferences > Network > R SMB can turn it off.
 if "$root/apps/RSMB/RSMB" --enable; then
     printf '%s\n' 'Installed. Shared folders appear in the R SMB volume on the Desktop.'
+    "$root/apps/RSMB/RSMB" --watch < /dev/null > /dev/null 2>&1 &
 else
     printf '%s\n' 'Installed, but the volume could not be mounted. See ~/config/settings/RSMB-mount.log.' >&2
 fi

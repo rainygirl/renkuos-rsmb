@@ -21,6 +21,8 @@ constexpr const char* Signature = "application/x-vnd.R-SMB";
 constexpr const char* MountPoint = "/R SMB Network";
 struct Server {
     std::string host, user, domain, share;
+    // Connected at login and again after the network changes (RSMB --watch).
+    bool autoConnect = true;
 };
 struct Settings {
     bool enabled = false;
@@ -64,13 +66,16 @@ inline Settings Load()
     while (std::getline(f, line)) {
         try {
             std::istringstream r(line);
-            std::string k, a, b, c, d;
+            std::string k, a, b, c, d, e;
             r >> k;
             if (k == "enabled") {
                 r >> a;
                 s.enabled = a == "1";
             } else if (k == "server" && r >> a >> b >> c >> d) {
                 Server v { Unhex(a), Unhex(b), Unhex(c), Unhex(d) };
+                // A fifth field, which 0.4 ignores: 0 = do not reconnect by itself.
+                if (r >> e)
+                    v.autoConnect = e != "0";
                 if (smb::SafeName(v.host))
                     s.servers.push_back(v);
             }
@@ -93,8 +98,8 @@ inline int Save(const Settings& s)
     }
     fprintf(f, "enabled %d\n", s.enabled);
     for (auto& r : s.servers)
-        fprintf(f, "server %s %s %s %s\n", Hex(r.host).c_str(), Hex(r.user).c_str(), Hex(r.domain).c_str(),
-            Hex(r.share).c_str());
+        fprintf(f, "server %s %s %s %s %d\n", Hex(r.host).c_str(), Hex(r.user).c_str(), Hex(r.domain).c_str(),
+            Hex(r.share).c_str(), r.autoConnect ? 1 : 0);
     bool ok = fflush(f) == 0;
     if (ok)
         ok = fsync(fileno(f)) == 0;

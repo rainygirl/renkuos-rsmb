@@ -67,6 +67,22 @@ Ou en une seule commande, qui choisit elle-même le dépôt de l'architecture ([
 curl -fsSL https://raw.githubusercontent.com/rainygirl/renkuos-rappmarket/main/install.sh | sh -s -- rsmb
 ```
 
+## Rester connecté
+
+Le volume R SMB est monté à l'ouverture de session. Ensuite, R SMB surveille
+le réseau : quand le Wi-Fi ou le câble revient, ou que l'adresse change, il
+reconnecte de lui-même les serveurs enregistrés, sans faire attendre Tracker.
+Un serveur injoignable est réessayé quelques fois, puis laissé de côté
+jusqu'au prochain changement de réseau. Une notification n'apparaît que si un
+serveur qui était connecté ne peut plus être joint, ou s'il refuse les
+identifiants enregistrés.
+
+Pour exclure un serveur, ouvrez **Réglages…** dans Préférences > Réseau >
+R SMB, sélectionnez le serveur, désactivez **Connecter à l'ouverture de
+session et après un changement de réseau** et cliquez sur **Enregistrer**.
+Désactiver R SMB à cet endroit désactive tout cela. Ce qu'il a fait est écrit
+dans `~/config/settings/RSMB-watch.log`.
+
 ## Licence
 
 MIT. Inclut libsmb2 (GNU LGPL 2.1) et des parties de Haiku (MIT).

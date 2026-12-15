@@ -66,6 +66,20 @@ Oppure con un solo comando, che sceglie da sé il repository per l'architettura 
 curl -fsSL https://raw.githubusercontent.com/rainygirl/renkuos-rappmarket/main/install.sh | sh -s -- rsmb
 ```
 
+## Restare connessi
+
+Il volume R SMB viene montato all'accesso. Poi R SMB tiene d'occhio la rete:
+quando il Wi-Fi o il cavo tornano, o l'indirizzo cambia, ricollega da solo i
+server salvati, senza far aspettare Tracker. Un server che non si raggiunge
+viene riprovato qualche volta e poi lasciato stare finché la rete non cambia
+di nuovo. Compare una notifica solo quando un server che era connesso non si
+riesce più a raggiungere, o quando rifiuta le credenziali salvate.
+
+Per escludere un server, apri **Impostazioni…** in Preferenze > Rete > R SMB,
+seleziona il server, disattiva **Connetti all'accesso e dopo i cambi di rete**
+e premi **Salva credenziali**. Disabilitando R SMB lì si disattiva tutto
+questo. Quello che ha fatto è scritto in `~/config/settings/RSMB-watch.log`.
+
 ## Licenza
 
 MIT. Include libsmb2 (GNU LGPL 2.1) e parti di Haiku (MIT).

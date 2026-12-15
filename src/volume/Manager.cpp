@@ -1,8 +1,10 @@
 #include "Settings.h"
 #include "Strings.h"
+#include "Volume.h"
 #include <Alert.h>
 #include <Application.h>
 #include <Button.h>
+#include <CheckBox.h>
 #include <ControlLook.h>
 #include <Entry.h>
 #include <LayoutBuilder.h>
@@ -20,15 +22,18 @@
 #include <thread>
 #include <sys/wait.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <OS.h>
 namespace {
 constexpr uint32 Scan = 'rscn', Configure = 'rcfg', Save = 'rsav', Select = 'rsel', Done = 'rdon';
+}
+namespace rsmb {
 bool Mounted()
 {
     struct stat a { }, b { };
     return stat(rsmb::MountPoint, &a) == 0 && stat("/", &b) == 0 && a.st_dev != b.st_dev;
 }
-int RunCommand(const std::vector<std::string>& args)
+int RunCommand(const std::vector<std::string>& args, int timeoutMs)
 {
     std::vector<char*> a;
     for (auto& s : args)
@@ -38,14 +43,33 @@ int RunCommand(const std::vector<std::string>& args)
     int e = posix_spawn(&pid, a[0], nullptr, nullptr, a.data(), environ);
     if (e)
         return e;
+    bigtime_t deadline = timeoutMs < 0 ? B_INFINITE_TIMEOUT : system_time() + bigtime_t(timeoutMs) * 1000;
     int status;
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR)
-            return errno;
+    for (;;) {
+        pid_t r = waitpid(pid, &status, timeoutMs < 0 ? 0 : WNOHANG);
+        if (r == pid)
+            break;
+        if (r < 0) {
+            if (errno != EINTR)
+                return errno;
+            continue;
+        }
+        if (system_time() >= deadline) {
+            kill(pid, SIGKILL); // a stuck mount or unmount: the caller must not hang with it
+            return ETIMEDOUT;
+        }
+        snooze(50000);
     }
     return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
 }
-int MountVolume()
+team_id VolumeServer()
+{
+    port_info info;
+    if (get_port_info(find_port("_userlandfs_rsmb_volume"), &info) == B_OK)
+        return info.team;
+    return -1;
+}
+int MountVolume(int timeoutMs)
 {
     if (Mounted())
         return 0;
@@ -78,7 +102,8 @@ int MountVolume()
         if (find_port("_userlandfs_rsmb_volume") < 0)
             return 1;
     }
-    return RunCommand({ "/boot/system/bin/mount", "-t", "userlandfs", "-p", "rsmb_volume", rsmb::MountPoint });
+    return RunCommand({ "/boot/system/bin/mount", "-t", "userlandfs", "-p", "rsmb_volume", rsmb::MountPoint },
+        timeoutMs);
 }
 int StopVolume()
 {
@@ -87,9 +112,9 @@ int StopVolume()
         if (e)
             return e;
     }
-    port_info info;
-    if (get_port_info(find_port("_userlandfs_rsmb_volume"), &info) == B_OK) {
-        BMessenger server(nullptr, info.team);
+    team_id team = VolumeServer();
+    if (team >= 0) {
+        BMessenger server(nullptr, team);
         server.SendMessage(B_QUIT_REQUESTED);
         for (int i = 0; i < 50 && find_port("_userlandfs_rsmb_volume") >= 0; ++i)
             snooze(100000);
@@ -98,24 +123,34 @@ int StopVolume()
     }
     return 0;
 }
+} // namespace rsmb
+namespace {
+using rsmb::MountVolume;
+using rsmb::Mounted;
+using rsmb::StopVolume;
 int SetEnabled(bool enabled)
 {
-    // Unmount first: a busy volume stays enabled and reports failure.
-    if (!enabled) {
-        int e = StopVolume();
-        if (e)
-            return e;
-    }
     auto s = rsmb::Load();
+    bool was = s.enabled;
     s.enabled = enabled;
+    // Saved before unmounting, so RSMB --watch does not mount it again meanwhile.
     if (rsmb::Save(s))
         return 1;
-    return enabled ? MountVolume() : 0;
+    if (enabled)
+        return MountVolume();
+    // A busy volume stays mounted and enabled, and reports failure.
+    int e = StopVolume();
+    if (e && was) {
+        s.enabled = true;
+        rsmb::Save(s);
+    }
+    return e;
 }
 class Window : public BWindow {
     BListView* servers;
     BScrollView* serversScroll;
     BTextControl *address, *user, *password, *domain;
+    BCheckBox* reconnect;
     BButton *find, *save;
     BStringView* status;
     rsmb::Settings settings;
@@ -194,6 +229,7 @@ class Window : public BWindow {
             if (!l.path.empty())
                 throw std::runtime_error("Enter a server or share, without a subfolder.");
             rsmb::Server r { l.host, user->Text(), domain->Text(), l.share };
+            r.autoConnect = reconnect->Value() == B_CONTROL_ON;
             settings = rsmb::Load();
             auto it = std::find_if(settings.servers.begin(), settings.servers.end(),
                 [&](const rsmb::Server& s) { return s.host == r.host; });
@@ -227,6 +263,8 @@ public:
         password = new BTextControl("password", rsmb::T("Password:"), "", nullptr);
         password->TextView()->HideTyping(true);
         domain = new BTextControl("domain", rsmb::T("Domain:"), "", nullptr);
+        reconnect = new BCheckBox("reconnect", rsmb::T("Connect at login and after network changes"), nullptr);
+        reconnect->SetValue(B_CONTROL_ON);
         find = new BButton("find", rsmb::T("Find servers"), new BMessage(Scan));
         save = new BButton("save", rsmb::T("Save login"), new BMessage(Save));
         status = new BStringView("status", rsmb::T("Select a server to enter its login, or add one."));
@@ -250,6 +288,7 @@ public:
                         .AddTextControl(password, 0, 2)
                         .AddTextControl(domain, 0, 3)
                     .End()
+                    .Add(reconnect)
                     .AddGroup(B_HORIZONTAL)
                         .AddGlue()
                         .Add(save)
@@ -288,6 +327,7 @@ public:
                 address->SetText(smb::Location { s.host, s.share, "" }.URL().c_str());
                 user->SetText(s.user.c_str());
                 domain->SetText(s.domain.c_str());
+                reconnect->SetValue(s.autoConnect ? B_CONTROL_ON : B_CONTROL_OFF);
                 password->SetText("");
                 password->MakeFocus(true);
             }
@@ -351,6 +391,23 @@ int main(int argc, char** argv)
             return Mounted() ? 0 : 1;
         if (a == "--restore")
             return rsmb::Load().enabled ? MountVolume() : 0;
+        if (a == "--watch")
+            return rsmb::Watch();
+        if (a == "--stop-watch") {
+            rsmb::StopWatch();
+            return 0;
+        }
+        if (a == "--auto" && argc == 4) {
+            // RSMB --auto <server> on|off: reconnect that saved server by itself, or not.
+            auto s = rsmb::Load();
+            bool found = false;
+            for (auto& r : s.servers)
+                if (r.host == argv[2]) {
+                    r.autoConnect = std::string(argv[3]) != "off";
+                    found = true;
+                }
+            return found ? rsmb::Save(s) : 1;
+        }
         if (a == "--mount")
             return MountVolume();
         if (a == "--unmount")

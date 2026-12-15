@@ -67,6 +67,20 @@ FuseSMB (`fusesmb_haiku`) は、RenkuOS/HaikuOS で共有フォルダーを開�
 curl -fsSL https://raw.githubusercontent.com/rainygirl/renkuos-rappmarket/main/install.sh | sh -s -- rsmb
 ```
 
+## 接続を保つ
+
+ログインすると R SMB ボリュームがマウントされます。その後 R SMB はネットワークを
+見守り、Wi-Fi やケーブルがつながり直したときやアドレスが変わったときに、保存した
+サーバーへ自動で接続し直します。その間 Tracker を待たせることはありません。
+接続できないサーバーは何度か試したあと、次にネットワークが変わるまでそのままに
+します。通知が出るのは、接続していたサーバーに再接続できなかったときと、
+サーバーが保存したログイン情報を拒否したときだけです。
+
+サーバーを対象から外すには、「ネットワーク」設定の R SMB で **設定…** を開き、
+サーバーを選んで **ログイン時とネットワークの変更後に自動で接続** をオフにし、
+**ログイン情報を保存** を押します。そこで R SMB を無効にすると、これもすべて
+止まります。動作の記録は `~/config/settings/RSMB-watch.log` にあります。
+
 ## ライセンス
 
 MIT。libsmb2 (GNU LGPL 2.1) と Haiku の一部 (MIT) を含みます。

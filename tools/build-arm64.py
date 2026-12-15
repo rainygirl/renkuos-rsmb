@@ -34,8 +34,8 @@ link=[lld,'-m','aarch64elf','--no-undefined','--no-rosegment','-z','norelro','--
 subprocess.run(link+['-shared','-soname','libsmb2.so.1','-o',str(out/'lib/libsmb2.so.1'),str(lib/'crti.o'),str(crt/'crtbeginS.o'),str(lib/'init_term_dyn.o'),*objects,'-lnetwork','-lposix_error_mapper','-lroot','-lgcc_s',str(crt/'crtendS.o'),str(lib/'crtn.o')],check=True)
 cppflags=['-std=c++17','-nostdinc++','-isystem',str(cxx),'-isystem',str(cxx/'aarch64-unknown-haiku'),'-I'+str(src/'include'),'-Isrc','-isystem','/__haiku/os/add-ons/graphics']+flags
 app=[]
-for name in ['Manager','Location','Discovery','Client']:
- obj=out/(name+'.o');subprocess.run([clang+'++',*cppflags,'-c',('src/volume/Manager.cpp' if name=='Manager' else 'src/'+name+'.cpp'),'-o',str(obj)],check=True);app.append(str(obj))
+for name in ['Manager','Watch','Location','Discovery','Client']:
+ obj=out/(name+'.o');subprocess.run([clang+'++',*cppflags,'-c',('src/volume/'+name+'.cpp' if name in ('Manager','Watch') else 'src/'+name+'.cpp'),'-o',str(obj)],check=True);app.append(str(obj))
 subprocess.run(link+['-shared','-e','_start','-soname','_APP_','-o',str(out/'RSMB'),str(lib/'crti.o'),str(crt/'crtbeginS.o'),str(lib/'start_dyn.o'),str(lib/'init_term_dyn.o'),*app,'-L'+str(out/'lib'),'-l:libsmb2.so.1','-lbe','-ltracker','-lnetwork','-lbsd','-lstdc++','-lgcc_s','-lroot',str(crt/'crtendS.o'),str(lib/'crtn.o')],check=True)
 print('Built ARM64 RSMB and private libsmb2')
 # Diagnostic binaries run against the same ARM64 objects and private runtime.
