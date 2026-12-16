@@ -95,6 +95,20 @@ premi **Aggiungi ai preferiti**. Fai doppio clic su di essa in **Preferiti**
 (o selezionala e premi **Connetti**) per aprirla in Tracker. Le password
 restano nel KeyStore di Haiku; `RSMB --open <nome>` fa lo stesso dal Terminale.
 
+## Riga di comando
+
+Dal Terminale, `/boot/system/apps/RSMB/RSMB` accetta alcune opzioni:
+
+```
+RSMB --open <nome>     apre un preferito in Tracker
+RSMB --mount           monta il volume R SMB (--unmount per smontarlo)
+RSMB --enable          attiva R SMB (--disable per disattivarlo)
+RSMB --help            tutte le opzioni
+RSMB --version         la versione installata
+```
+
+Senza opzioni apre le impostazioni, o le porta in primo piano.
+
 ## Licenza
 
 MIT. Include libsmb2 (GNU LGPL 2.1) e parti di Haiku (MIT).

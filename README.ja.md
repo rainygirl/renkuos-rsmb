@@ -94,6 +94,20 @@ curl -fsSL https://raw.githubusercontent.com/rainygirl/renkuos-rappmarket/main/i
 選んで **接続** を押す) と Tracker で開きます。パスワードは Haiku KeyStore に保存
 されます。ターミナルからは `RSMB --open <名前>` で開けます。
 
+## コマンドライン
+
+ターミナルでは `/boot/system/apps/RSMB/RSMB` にいくつかのオプションを渡せます。
+
+```
+RSMB --open <名前>     お気に入りを Tracker で開く
+RSMB --mount           R SMB ボリュームをマウント (--unmount で解除)
+RSMB --enable          R SMB をオンにする (--disable でオフ)
+RSMB --help            すべてのオプション
+RSMB --version         インストールされているバージョン
+```
+
+オプションなしで実行すると設定が開きます (開いていれば前面に出ます)。
+
 ## ライセンス
 
 MIT。libsmb2 (GNU LGPL 2.1) と Haiku の一部 (MIT) を含みます。

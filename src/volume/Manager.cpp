@@ -2,11 +2,13 @@
 #include "Strings.h"
 #include "Volume.h"
 #include <Alert.h>
+#include <AppFileInfo.h>
 #include <Application.h>
 #include <Button.h>
 #include <CheckBox.h>
 #include <ControlLook.h>
 #include <Entry.h>
+#include <File.h>
 #include <LayoutBuilder.h>
 #include <ListView.h>
 #include <Message.h>
@@ -24,6 +26,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <OS.h>
+#include <image.h>
 namespace {
 constexpr uint32 Scan = 'rscn', Configure = 'rcfg', Save = 'rsav', Select = 'rsel', Done = 'rdon';
 constexpr uint32 FavoriteSelect = 'rfsl', FavoriteOpen = 'rfop', FavoriteAdd = 'rfad', FavoriteRemove = 'rfrm';
@@ -569,11 +572,14 @@ public:
     }
 };
 // RSMB runs as several programs at once - the RSMB --watch login job, the
-// volume's --auth helper, the settings window - so it is not single-launch:
-// with B_SINGLE_LAUNCH the system took the running watcher for the app, and
-// both the settings window and the volume's password lookup quietly handed
-// over to it and quit. One settings window is kept here instead: a second
-// start brings the first one's window to the front.
+// volume's --auth helper, RSMB --open, the settings window - so it is not
+// single-launch: with B_SINGLE_LAUNCH the system took the running watcher for
+// the app, and both the settings window and the volume's password lookup
+// quietly handed over to it and quit. One settings window is kept here
+// instead: the first one holds a port of this name, and a second start brings
+// its window to the front. (Not every team with RSMB's signature: RSMB --open
+// has it too, and never reads its messages.)
+const char* const kSettingsPort = "R SMB settings";
 class Application : public BApplication {
     Window* window = nullptr;
     bool forwarded = false;
@@ -582,16 +588,13 @@ public:
     Application()
         : BApplication(rsmb::Signature)
     {
-        team_id watcher = rsmb::WatchTeam();
-        BList teams;
-        be_roster->GetAppList(rsmb::Signature, &teams);
-        for (int32 i = 0; i < teams.CountItems() && !forwarded; ++i) {
-            team_id team = team_id(addr_t(teams.ItemAt(i)));
-            if (team == Team() || team == watcher)
-                continue;
-            BMessenger other(nullptr, team);
+        port_info info;
+        if (get_port_info(find_port(kSettingsPort), &info) == B_OK && info.team != Team()) {
+            BMessenger other(nullptr, info.team);
             forwarded = other.IsValid() && other.SendMessage(Configure) == B_OK;
         }
+        if (!forwarded)
+            create_port(1, kSettingsPort);
     }
     void ReadyToRun() override
     {
@@ -612,6 +615,45 @@ public:
             BApplication::MessageReceived(m);
     }
 };
+// The version in RSMB's own resources (resources/App.rdef).
+std::string Version()
+{
+    image_info image;
+    int32 cookie = 0;
+    while (get_next_image_info(B_CURRENT_TEAM, &cookie, &image) == B_OK) {
+        if (image.type != B_APP_IMAGE)
+            continue;
+        BFile file(image.name, B_READ_ONLY);
+        BAppFileInfo info(&file);
+        version_info v;
+        if (info.InitCheck() == B_OK && info.GetVersionInfo(&v, B_APP_VERSION_KIND) == B_OK)
+            return std::to_string(v.major) + "." + std::to_string(v.middle) + "." + std::to_string(v.minor);
+        break;
+    }
+    return "(unknown version)";
+}
+void Usage(FILE* out)
+{
+    fputs("Usage: RSMB [option]\n"
+          "With no option, opens R SMB settings (or brings them to the front).\n"
+          "\n"
+          "  --open <name>          open the favorite <name> in Tracker\n"
+          "  --add-server <smb://server[/share]>\n"
+          "                         add a server to the saved servers\n"
+          "  --auto <server> on|off connect that saved server at login and after\n"
+          "                         network changes, or not\n"
+          "  --enable, --disable    turn R SMB on or off (mounts or unmounts the volume)\n"
+          "  --mount, --unmount     mount or unmount the R SMB volume\n"
+          "  --is-mounted           exit 0 if the volume is mounted, 1 if not\n"
+          "  --restore              mount the volume if R SMB is turned on\n"
+          "  --watch                keep saved servers connected (the login job)\n"
+          "  --stop-watch           stop a running RSMB --watch\n"
+          "  --installed            run by the package after it is installed\n"
+          "  --auth <server>        password helper of the volume (internal)\n"
+          "  -h, --help             show this help\n"
+          "  --version              show the version\n",
+        out);
+}
 }
 int main(int argc, char** argv)
 {
@@ -632,6 +674,15 @@ int main(int argc, char** argv)
     }
     if (argc >= 2) {
         std::string a = argv[1];
+        // Before any BApplication: these never touch a running RSMB.
+        if (a == "--help" || a == "-h") {
+            Usage(stdout);
+            return 0;
+        }
+        if (a == "--version") {
+            printf("R SMB %s\n", Version().c_str());
+            return 0;
+        }
         if (a == "--is-mounted")
             return Mounted() ? 0 : 1;
         if (a == "--restore")
@@ -670,7 +721,6 @@ int main(int argc, char** argv)
             return SetEnabled(false);
         if (a == "--open" && argc == 3) {
             // RSMB --open <favorite name>: as a double-click in Favorites.
-            BApplication helper("application/x-vnd.R-SMB-open");
             rsmb::Favorite f;
             for (auto& v : rsmb::Load().favorites)
                 if (v.name == argv[2])
@@ -679,6 +729,9 @@ int main(int argc, char** argv)
                 fprintf(stderr, "RSMB: no favorite named %s\n", argv[2]);
                 return 1;
             }
+            // RSMB's own signature, as in its resources (another one makes libbe
+            // complain); the settings window does not take this team for itself.
+            BApplication helper(rsmb::Signature);
             int r = OpenFavorite(f);
             if (r != Opened)
                 fprintf(stderr, "RSMB: %s\n", OpenText(r, f.name).String());
@@ -694,6 +747,12 @@ int main(int argc, char** argv)
             auto s = rsmb::Load();
             s.servers.push_back({ l.host, "", "", l.share });
             return rsmb::Save(s);
+        }
+        if (a.size() > 1 && a[0] == '-') {
+            // An unknown option, or a known one with the wrong arguments.
+            fprintf(stderr, "RSMB: unknown option or missing argument: %s\n", argv[1]);
+            Usage(stderr);
+            return 2;
         }
     }
     Application app;

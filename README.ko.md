@@ -90,6 +90,20 @@ Wi-Fi나 케이블이 다시 연결되거나, 주소가 바뀌거나, 컴퓨터�
 클릭하면(또는 선택하고 **연결**을 누르면) Tracker에서 열립니다. 비밀번호는
 Haiku KeyStore에 보관됩니다. 터미널에서는 `RSMB --open <이름>`으로 열 수 있습니다.
 
+## 명령줄
+
+터미널에서 `/boot/system/apps/RSMB/RSMB`에 몇 가지 옵션을 줄 수 있습니다.
+
+```
+RSMB --open <이름>     즐겨찾기를 Tracker에서 열기
+RSMB --mount           R SMB 볼륨 마운트 (--unmount로 해제)
+RSMB --enable          R SMB 켜기 (--disable로 끄기)
+RSMB --help            모든 옵션 보기
+RSMB --version         설치된 버전 보기
+```
+
+옵션 없이 실행하면 설정 창이 열리거나, 이미 열려 있으면 앞으로 나옵니다.
+
 ## 라이선스
 
 MIT. libsmb2(GNU LGPL 2.1)와 Haiku의 일부(MIT)가 포함되어 있습니다.

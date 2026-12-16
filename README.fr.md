@@ -99,6 +99,20 @@ Pour ouvrir d'un double-clic un partage que vous utilisez souvent, ouvrez
 dans Tracker. Les mots de passe restent dans le KeyStore de Haiku ;
 `RSMB --open <nom>` fait de même depuis le Terminal.
 
+## Ligne de commande
+
+Depuis le Terminal, `/boot/system/apps/RSMB/RSMB` accepte quelques options :
+
+```
+RSMB --open <nom>      ouvre un favori dans Tracker
+RSMB --mount           monte le volume R SMB (--unmount pour le démonter)
+RSMB --enable          active R SMB (--disable pour le désactiver)
+RSMB --help            toutes les options
+RSMB --version         la version installée
+```
+
+Sans option, il ouvre les réglages, ou les met au premier plan.
+
 ## Licence
 
 MIT. Inclut libsmb2 (GNU LGPL 2.1) et des parties de Haiku (MIT).

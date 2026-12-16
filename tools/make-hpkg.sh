@@ -11,6 +11,8 @@
 # The version defaults to packaging/VERSION. Writes dist/<name>-<version>-<arch>.hpkg
 # with the Linux build of RenkuOS's `package` tool in a container.
 #
+#   COMPRESSION    package heap compression: default zlib for arm64 (as the
+#                  published arm64 packages), the tool's default otherwise
 #   CONTAINER      default haiku-builder
 #   PACKAGE_TOOL   default: the arm64 build tree's
 set -e
@@ -28,6 +30,7 @@ case "$ARCH" in
 	x86) NAME=rsmb_x86; PKGARCH=x86_gcc2; REQUIRES='haiku_x86\n\tuserland_fs'; VOLDIR=add-ons/x86/userlandfs ;;
 	*) echo "usage: $0 arm64|x86_64|x86 [version]" >&2; exit 1 ;;
 esac
+[ "$ARCH" = arm64 ] && COMPRESSION="${COMPRESSION:-zlib}"
 case "$VERSION" in
 	*-*) ;;
 	*) echo "$0: the version needs a revision, as in 0.5.0-1" >&2; exit 1 ;;
@@ -70,6 +73,6 @@ docker exec "$CONTAINER" mkdir -p "$REMOTE/root"
 COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -cf - -C "$D" . \
 	| docker exec -i "$CONTAINER" tar xf - --no-same-owner -C "$REMOTE/root"
 docker exec "$CONTAINER" sh -c \
-	"export LD_LIBRARY_PATH=$GENERATED/objects/linux/lib; cd '$REMOTE/root' && '$PACKAGE_TOOL' create -q '../$FILE'"
+	"export LD_LIBRARY_PATH=$GENERATED/objects/linux/lib; cd '$REMOTE/root' && '$PACKAGE_TOOL' create -q ${COMPRESSION:+-z $COMPRESSION} '../$FILE'"
 docker cp "$CONTAINER:$REMOTE/$FILE" "$HERE/dist/$FILE"
 echo "$HERE/dist/$FILE"

@@ -232,12 +232,6 @@ int ProbePath(const std::string& path, bool list, int timeoutMs)
     return Probe(list ? ListBody : StatBody, path, timeoutMs);
 }
 
-team_id WatchTeam()
-{
-    port_info info;
-    return get_port_info(find_port(kWatchPort), &info) == B_OK ? info.team : -1;
-}
-
 void StopWatch()
 {
     port_info info;

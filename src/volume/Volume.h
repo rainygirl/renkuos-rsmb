@@ -21,8 +21,6 @@ int Watch();
 // never blocks the caller.
 enum { kProbeOk = 0, kProbeFailed = 1, kProbeDenied = 2, kProbeTimedOut = 100 };
 int ProbePath(const std::string& path, bool list, int timeoutMs);
-// The team of the running RSMB --watch, or -1.
-team_id WatchTeam();
 // Stops a running RSMB --watch (before the package is removed or upgraded).
 void StopWatch();
 } // namespace rsmb
