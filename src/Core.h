@@ -12,6 +12,10 @@ struct Location {
     Location Parent() const;
     Location Child(const std::string& name) const;
     static Location Parse(const std::string& text);
+    // Parse without exceptions: false with the reason in error. (Exceptions are
+    // never caught on RenkuOS arm64 so far - they end the program - so the volume
+    // and the settings window's own paths use only this.)
+    static bool TryParse(const std::string& text, Location& result, std::string& error);
 };
 bool SafeName(const std::string& name);
 struct Entry {
@@ -45,6 +49,10 @@ std::string HostName(const std::string& address);
 // Kerberos for Mac accounts without "Windows File Sharing". On failure returns
 // nullptr with a negative errno in status and the server's message in error.
 void* Connect(const std::string& host, const std::string& share, const Credentials& auth, int& status,
+    std::string& error);
+// The share names of a server, without exceptions: 0, or a negative errno
+// (-EACCES for a refused login) with the server's message in error.
+int ListShares(const std::string& host, const Credentials& auth, std::vector<std::string>& names,
     std::string& error);
 class Client {
 public:

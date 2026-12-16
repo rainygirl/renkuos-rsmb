@@ -16,6 +16,13 @@
 //    and could not be reconnected, or a login the server refused.
 //  - If the volume itself stops answering twice in a row, its userlandfs
 //    server is stopped and the volume mounted again.
+//  - A wake from sleep, or a long stall, counts like a network change even
+//    when the network looks the same afterwards (Reconnect.h's WakeDetector:
+//    the clocks drift apart, or a two-second pause lasted much longer).
+//  - A connected share is checked again every five minutes, which replaces a
+//    session the server or a NAT dropped before anyone has to wait on it; one
+//    given up on is tried again every ten minutes, quietly.
+//  - Favorites (R SMB settings) are kept connected like their server.
 //
 // It does nothing while the volume is turned off in Preferences > Network >
 // R SMB, and skips each server whose "Connect at login and after network
@@ -73,7 +80,7 @@ void Log(const char* format, ...)
     fflush(logFile);
 }
 
-enum { kOk = 0, kFailed = 1, kDenied = 2, kNotMounted = 3, kTimedOut = 100 };
+enum { kOk = kProbeOk, kFailed = kProbeFailed, kDenied = kProbeDenied, kNotMounted = 3, kTimedOut = kProbeTimedOut };
 
 // Probes that ran out of time. They are killed, and reaped here later, so
 // none is left as a zombie; one stuck in the kernel goes when its call ends.
@@ -219,6 +226,18 @@ void Recover()
 }
 } // namespace
 
+int ProbePath(const std::string& path, bool list, int timeoutMs)
+{
+    Reap();
+    return Probe(list ? ListBody : StatBody, path, timeoutMs);
+}
+
+team_id WatchTeam()
+{
+    port_info info;
+    return get_port_info(find_port(kWatchPort), &info) == B_OK ? info.team : -1;
+}
+
 void StopWatch()
 {
     port_info info;
@@ -239,6 +258,12 @@ int Watch()
     Log("R SMB watch started");
 
     ReconnectPlanner planner;
+    WakeDetector clocks;
+    auto sample = [&](int64_t expected) {
+        return clocks.Sample(system_time() / 1000, real_time_clock_usecs() / 1000, expected);
+    };
+    sample(-1);
+    int64_t waited = -1;
     Settings settings;
     Stamp stamp;
     stamp.size = -2; // read on the first pass
@@ -254,21 +279,34 @@ int Watch()
 
     for (;;) {
         Reap();
+        bool woke = sample(waited);
         int64_t now = Now();
 
         Stamp current = SettingsStamp();
         if (current != stamp) {
+            bool firstRead = stamp.size == -2;
             stamp = current;
             bool was = settings.enabled;
             settings = Load();
             std::vector<std::string> keys;
-            if (settings.enabled)
+            if (settings.enabled) {
                 for (auto& s : settings.servers)
                     if (s.autoConnect)
                         keys.push_back(Key(s));
+                // A favorite share is kept connected along with its server.
+                for (auto& f : settings.favorites)
+                    for (auto& s : settings.servers)
+                        if (s.host == f.host && s.autoConnect && !f.share.empty())
+                            keys.push_back(f.host + "/" + f.share);
+                std::sort(keys.begin(), keys.end());
+                keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+            }
+            bool first = firstRead || was != settings.enabled;
             planner.SetShares(keys, now);
-            Log("settings: volume %s, %d of %d servers reconnect by themselves", settings.enabled ? "on" : "off",
-                int(keys.size()), int(settings.servers.size()));
+            if (!first)
+                planner.RetryFailed(now); // a login may have been saved
+            Log("settings: volume %s, %d servers, %d favorites, %d kept connected", settings.enabled ? "on" : "off",
+                int(settings.servers.size()), int(settings.favorites.size()), int(keys.size()));
             if (settings.enabled && !was) {
                 wantMount = true; // turned on again: --enable mounts it, this covers a failure there
                 mountFailures = 0;
@@ -276,8 +314,18 @@ int Watch()
             }
         }
         if (!settings.enabled) {
+            sample(-1);
             snooze(bigtime_t(kTick) * 1000);
+            waited = kTick;
             continue;
+        }
+
+        if (woke) {
+            Log("woke from sleep, or the watcher was held up: checking every share again");
+            planner.Wake(now);
+            mountFailures = 0;
+            nextMount = 0;
+            nextVolumeCheck = now;
         }
 
         std::string signature = NetworkSignature();
@@ -350,15 +398,17 @@ int Watch()
             for (auto& key : planner.Due(now)) {
                 std::string path = std::string(MountPoint) + "/" + key;
                 bool share = key.find('/') != std::string::npos;
+                bool was = planner.Connected(key);
                 int r = Probe(share ? StatBody : ListBody, path, kShareTimeout);
                 Outcome outcome = r == kOk ? Outcome::Ok : r == kDenied ? Outcome::Denied : Outcome::Unreachable;
                 bool lasting = planner.Report(key, outcome, Now());
-                if (outcome == Outcome::Ok)
-                    Log("%s: connected", key.c_str());
-                else
+                if (outcome == Outcome::Ok) {
+                    if (!was)
+                        Log("%s: connected", key.c_str());
+                } else
                     Log("%s: %s (attempt %d)%s", key.c_str(),
                         r == kTimedOut ? "no answer" : r == kDenied ? "login refused" : "not reachable",
-                        planner.Attempts(key), planner.GaveUp(key) ? ", giving up until the network changes" : "");
+                        planner.Attempts(key), planner.GaveUp(key) ? ", trying again now and then" : "");
                 if (lasting) {
                     BString text;
                     text.SetToFormat(T(outcome == Outcome::Denied
@@ -375,7 +425,9 @@ int Watch()
         int64_t due = planner.NextDue();
         if (volumeUp && due > now && due - now < wait)
             wait = due - now;
-        snooze(bigtime_t(std::max<int64_t>(wait, 100)) * 1000);
+        waited = std::max<int64_t>(wait, 100);
+        sample(-1); // the probes above may have taken a while: only the pause below counts
+        snooze(bigtime_t(waited) * 1000);
     }
 }
 } // namespace rsmb

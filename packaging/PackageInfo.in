@@ -2,7 +2,7 @@ name			@NAME@
 version			@VERSION@
 architecture	@ARCH@
 summary			"Shared folders of Windows PCs, Macs and NAS devices as a Tracker volume"
-description		"R SMB shows SMB2/SMB3 network shares as ordinary folders in an R SMB volume on the Desktop. Servers on the local network are found automatically and shown by name; Macs work with their normal user accounts. Copy, rename, open and save files directly in Tracker and any application. The volume is mounted at login, and saved servers are connected again by themselves after the network changes (each can be left out); a notification appears only when one stays out of reach. Logins are kept in Haiku KeyStore and set in Preferences > Network > R SMB. English, Japanese, Korean, Italian and French."
+description		"R SMB shows SMB2/SMB3 network shares as ordinary folders in an R SMB volume on the Desktop. Servers on the local network are found automatically and shown by name; Macs work with their normal user accounts. Copy, rename, open and save files directly in Tracker and any application. The volume is mounted at login, and saved servers are connected again by themselves after the network changes or the computer wakes from sleep (each can be left out); a notification appears only when one stays out of reach. Favorite shares open in Tracker with a double-click. Logins are kept in Haiku KeyStore and set in Preferences > Network > R SMB. English, Japanese, Korean, Italian and French."
 packager		"RENKU <renku@localhost>"
 vendor			"RENKU"
 copyrights {

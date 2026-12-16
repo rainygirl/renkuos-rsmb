@@ -69,16 +69,31 @@ curl -fsSL https://raw.githubusercontent.com/rainygirl/renkuos-rappmarket/main/i
 ## Restare connessi
 
 Il volume R SMB viene montato all'accesso. Poi R SMB tiene d'occhio la rete:
-quando il Wi-Fi o il cavo tornano, o l'indirizzo cambia, ricollega da solo i
-server salvati, senza far aspettare Tracker. Un server che non si raggiunge
-viene riprovato qualche volta e poi lasciato stare finché la rete non cambia
-di nuovo. Compare una notifica solo quando un server che era connesso non si
+quando il Wi-Fi o il cavo tornano, l'indirizzo cambia o il computer esce
+dallo stop, ricollega da solo i server salvati, senza far aspettare Tracker.
+Le condivisioni connesse vengono controllate ogni pochi minuti, così una
+sessione chiusa dal server viene sostituita prima che tu apra una cartella.
+Un server che non si raggiunge viene riprovato qualche volta, poi ogni dieci
+minuti. Compare una notifica solo quando un server che era connesso non si
 riesce più a raggiungere, o quando rifiuta le credenziali salvate.
+
+Un file aperto mentre il suo server sparisce non blocca il programma: un file
+in lettura riprende quando il server torna, uno in scrittura segnala subito
+un errore, così puoi salvarlo di nuovo.
 
 Per escludere un server, apri **Impostazioni…** in Preferenze > Rete > R SMB,
 seleziona il server, disattiva **Connetti all'accesso e dopo i cambi di rete**
 e premi **Salva credenziali**. Disabilitando R SMB lì si disattiva tutto
 questo. Quello che ha fatto è scritto in `~/config/settings/RSMB-watch.log`.
+
+## Preferiti
+
+Per aprire con un doppio clic una condivisione che usi spesso, apri
+**Impostazioni…** in Preferenze > Rete > R SMB, inseriscila come
+`smb://server/condivisione` con nome utente e password, dalle un **Nome** e
+premi **Aggiungi ai preferiti**. Fai doppio clic su di essa in **Preferiti**
+(o selezionala e premi **Connetti**) per aprirla in Tracker. Le password
+restano nel KeyStore di Haiku; `RSMB --open <nome>` fa lo stesso dal Terminale.
 
 ## Licenza
 

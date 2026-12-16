@@ -59,7 +59,13 @@ void BackoffAndQuietGiveUp()
     // Never connected in this session: given up without a notification.
     CHECK(!p.Report("away", Outcome::Unreachable, t));
     CHECK(p.GaveUp("away"));
-    CHECK(p.Due(t + 10000000).empty());
+    // Then only every ten minutes, quietly: a server that was off may be back.
+    CHECK(p.Due(t + 600000 - 1).empty());
+    t += 600000;
+    CHECK(p.Due(t).size() == 1);
+    CHECK(!p.Report("away", Outcome::Unreachable, t));
+    CHECK(p.GaveUp("away"));
+    CHECK(p.NextDue() == t + 600000);
     // The next network change tries again from the start.
     p.SetNetwork("eth=198.51.100.2;", t + 1);
     CHECK(p.Due(t + 1 + 3000).size() == 1);
@@ -150,6 +156,102 @@ void SameNetworkIsNoChange()
     CHECK(p.Due(100000).empty());
     CHECK(p.Changes() == 1);
 }
+void SleepAndWake()
+{
+    ReconnectPlanner p;
+    p.SetShares({ "nas/media", "pc/docs" }, 0);
+    p.SetNetwork("wifi=192.0.2.2;", 0);
+    p.Due(3000);
+    p.Report("nas/media", Outcome::Ok, 3000);
+    p.Report("pc/docs", Outcome::Denied, 3000);
+    // Asleep for an hour; Wi-Fi comes back with the same address, so the
+    // signature never changes. The wake alone checks everything again,
+    // the refused login included.
+    p.Wake(3600000);
+    CHECK(p.Wakes() == 1 && p.Changes() == 1);
+    CHECK(!p.Connected("nas/media") && !p.GaveUp("pc/docs"));
+    CHECK(p.Due(3600000).empty());
+    auto due = p.Due(3603000);
+    CHECK(due.size() == 2);
+    // The server is still asleep itself: retried, then a notification, since
+    // it was connected before the machine slept.
+    int64_t t = 3603000;
+    bool notified = false;
+    for (int i = 0; i < 5; ++i) {
+        if (i)
+            CHECK(p.Due(t).size() == 1);
+        notified = p.Report("nas/media", Outcome::Unreachable, t);
+        t += 200000;
+    }
+    CHECK(notified);
+}
+
+void KeepAliveIsQuiet()
+{
+    ReconnectPlanner p;
+    p.SetShares({ "nas/media" }, 0);
+    p.SetNetwork("eth=192.0.2.2;", 0);
+    p.Due(3000);
+    p.Report("nas/media", Outcome::Ok, 3000);
+    CHECK(p.NextDue() == 303000);
+    CHECK(p.Due(302999).empty());
+    // Checked every five minutes; the NAS was switched off meanwhile. Nothing
+    // changed on this side, so giving up stays quiet...
+    int64_t t = 303000;
+    for (int i = 0; i < 5; ++i) {
+        CHECK(p.Due(t).size() == 1);
+        CHECK(!p.Report("nas/media", Outcome::Unreachable, t));
+        t += 200000;
+    }
+    CHECK(p.GaveUp("nas/media"));
+    // ...and when it is switched on again, the next idle retry finds it.
+    t += 600000;
+    CHECK(p.Due(t).size() == 1);
+    p.Report("nas/media", Outcome::Ok, t);
+    CHECK(p.Connected("nas/media") && !p.GaveUp("nas/media"));
+}
+
+void SavedLoginRetriesRefused()
+{
+    ReconnectPlanner p;
+    p.SetShares({ "server/home", "other" }, 0);
+    p.SetNetwork("eth=192.0.2.2;", 0);
+    p.Due(3000);
+    CHECK(p.Report("server/home", Outcome::Denied, 3000));
+    p.Report("other", Outcome::Ok, 3000);
+    p.RetryFailed(10000);
+    auto due = p.Due(13000);
+    CHECK(due.size() == 1 && due[0] == "server/home");
+    // Refused again with the new password: no second notification.
+    CHECK(!p.Report("server/home", Outcome::Denied, 13000));
+}
+
+void WakeDetection()
+{
+    rsmb::WakeDetector w(30000);
+    int64_t mono = 1000, wall = 1700000000000LL;
+    CHECK(!w.Sample(mono, wall, 2000));
+    for (int i = 0; i < 100; ++i) { // ordinary passes, a little late at times
+        mono += 2000 + (i % 7) * 300;
+        wall += 2000 + (i % 7) * 300 + (i % 3);
+        CHECK(!w.Sample(mono, wall, 2000));
+    }
+    // Monotonic clock stood still for an hour while asleep; the wall clock went on.
+    mono += 2000;
+    wall += 3600000;
+    CHECK(w.Sample(mono, wall, 2000));
+    CHECK(!w.Sample(mono + 2000, wall + 2000, 2000));
+    // Monotonic clock kept counting through the sleep: the pass took an hour.
+    mono += 3600000;
+    wall += 3600000 + 2000;
+    CHECK(w.Sample(mono, wall, 2000));
+    // The volume samples at no regular pace: a long quiet spell is no wake...
+    rsmb::WakeDetector v(30000);
+    CHECK(!v.Sample(0, 5000));
+    CHECK(!v.Sample(7200000, 7205000));
+    // ...but a jump between the clocks is.
+    CHECK(v.Sample(7300000, 7305000 + 600000));
+}
 } // namespace
 
 int main()
@@ -160,6 +262,10 @@ int main()
     RefusedLoginIsNotRetried();
     OptOutAndSettingsChanges();
     SameNetworkIsNoChange();
+    SleepAndWake();
+    KeepAliveIsQuiet();
+    SavedLoginRetriesRefused();
+    WakeDetection();
     // The real signature of this machine: stable between two reads.
     std::string a = rsmb::NetworkSignature(), b = rsmb::NetworkSignature();
     CHECK(a == b);

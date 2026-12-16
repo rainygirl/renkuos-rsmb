@@ -70,16 +70,31 @@ curl -fsSL https://raw.githubusercontent.com/rainygirl/renkuos-rappmarket/main/i
 ## Staying connected
 
 The R SMB volume is mounted when you log in. After that, R SMB keeps an eye
-on the network: when Wi-Fi or a cable comes back, or the address changes, it
-connects the saved servers again by itself, without making Tracker wait. A
-server that cannot be reached is tried a few more times and then left alone
-until the network changes again. A notification appears only when a server
-that was connected cannot be reached again, or refuses the saved login.
+on the network: when Wi-Fi or a cable comes back, the address changes, or the
+computer wakes from sleep, it connects the saved servers again by itself,
+without making Tracker wait. Connected shares are checked every few minutes,
+so a session the server dropped is replaced before you open a folder. A
+server that cannot be reached is tried a few more times, then every ten
+minutes. A notification appears only when a server that was connected cannot
+be reached again, or refuses the saved login.
+
+A file that is open while its server goes away does not freeze the program:
+a file being read carries on once the server is back, and one being written
+reports an error at once, so you can save it again.
 
 To leave a server out, open **Settings…** in Preferences > Network > R SMB,
 select the server, turn off **Connect at login and after network changes**
 and press **Save login**. Turning R SMB off there turns all of this off. What
 it did is written to `~/config/settings/RSMB-watch.log`.
+
+## Favorites
+
+To keep a share you use often one double-click away, open **Settings…** in
+Preferences > Network > R SMB, enter it as `smb://server/share` with its user
+and password, give it a **Name** and press **Add to favorites**. Double-click
+it in **Favorites** (or select it and press **Connect**) to open it in
+Tracker. Passwords stay in Haiku KeyStore; `RSMB --open <name>` does the same
+from Terminal.
 
 ## License
 

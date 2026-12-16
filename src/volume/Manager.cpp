@@ -26,6 +26,7 @@
 #include <OS.h>
 namespace {
 constexpr uint32 Scan = 'rscn', Configure = 'rcfg', Save = 'rsav', Select = 'rsel', Done = 'rdon';
+constexpr uint32 FavoriteSelect = 'rfsl', FavoriteOpen = 'rfop', FavoriteAdd = 'rfad', FavoriteRemove = 'rfrm';
 }
 namespace rsmb {
 bool Mounted()
@@ -128,6 +129,63 @@ namespace {
 using rsmb::MountVolume;
 using rsmb::Mounted;
 using rsmb::StopVolume;
+enum { Opened = 0, OpenOff, OpenSave, OpenMount, OpenUnreachable, OpenDenied, OpenTracker };
+// Opens a favorite in Tracker. A favorite saved with a user switches its server
+// to that login first (the volume has one per server); one saved without a user
+// uses whatever login its server has. The volume is mounted when needed, and
+// the share checked from a child process, so a server that does not answer
+// leaves the caller waiting 30 seconds at most.
+int OpenFavorite(const rsmb::Favorite& f)
+{
+    auto s = rsmb::Load();
+    if (!s.enabled)
+        return OpenOff;
+    auto it = std::find_if(s.servers.begin(), s.servers.end(),
+        [&](const rsmb::Server& r) { return r.host == f.host; });
+    bool changed = false;
+    if (it == s.servers.end()) {
+        s.servers.push_back({ f.host, f.user, f.domain, f.share });
+        changed = true;
+    } else if (!f.user.empty() && (it->user != f.user || it->domain != f.domain)) {
+        it->user = f.user;
+        it->domain = f.domain;
+        changed = true;
+    }
+    if (changed && rsmb::Save(s))
+        return OpenSave;
+    if (!Mounted() && MountVolume(20000))
+        return OpenMount;
+    std::string path = std::string(rsmb::MountPoint) + "/" + f.host;
+    if (!f.share.empty())
+        path += "/" + f.share;
+    int r = rsmb::ProbePath(path, f.share.empty(), 30000);
+    if (r == rsmb::kProbeDenied)
+        return OpenDenied;
+    if (r != rsmb::kProbeOk)
+        return OpenUnreachable;
+    entry_ref ref;
+    if (get_ref_for_path(path.c_str(), &ref) != B_OK)
+        return OpenTracker;
+    BMessenger tracker("application/x-vnd.Be-TRAK");
+    BMessage open(B_REFS_RECEIVED);
+    open.AddRef("refs", &ref);
+    return tracker.SendMessage(&open) == B_OK ? Opened : OpenTracker;
+}
+BString OpenText(int result, const std::string& name)
+{
+    static const char* const texts[] = {
+        "Opened %s in Tracker.",
+        "R SMB is turned off. Turn it on in Preferences > Network > R SMB.",
+        "Could not save the favorites.",
+        "The R SMB volume could not be mounted. See ~/config/settings/RSMB-mount.log.",
+        "%s did not answer. Check that it is turned on and on this network.",
+        "%s refused the login. Select it, enter the password and add it to favorites again.",
+        "Could not open %s in Tracker.",
+    };
+    BString text;
+    text.SetToFormat(rsmb::T(texts[result >= 0 && result <= OpenTracker ? result : OpenTracker]), name.c_str());
+    return text;
+}
 int SetEnabled(bool enabled)
 {
     auto s = rsmb::Load();
@@ -149,9 +207,10 @@ int SetEnabled(bool enabled)
 class Window : public BWindow {
     BListView* servers;
     BScrollView* serversScroll;
-    BTextControl *address, *user, *password, *domain;
+    BListView* favorites;
+    BTextControl *address, *user, *password, *domain, *name;
     BCheckBox* reconnect;
-    BButton *find, *save;
+    BButton *find, *save, *addFavorite, *removeFavorite, *connect;
     BStringView* status;
     rsmb::Settings settings;
     std::thread worker;
@@ -170,6 +229,112 @@ class Window : public BWindow {
         }
         serversScroll->SetExplicitMinSize(BSize(width + be_control_look->DefaultLabelSpacing() * 3
                 + B_V_SCROLL_BAR_WIDTH, B_SIZE_UNSET));
+        while (auto* item = favorites->RemoveItem(int32(0)))
+            delete item;
+        for (auto& f : settings.favorites) {
+            std::string shown = "\\\\" + f.host + (f.share.empty() ? "" : "\\" + f.share);
+            std::string text = f.name + "  —  " + shown;
+            if (!f.user.empty())
+                text += "  (" + f.user + ")";
+            favorites->AddItem(new BStringItem(text.c_str()));
+        }
+        UpdateButtons();
+    }
+    void UpdateButtons()
+    {
+        bool selected = favorites->CurrentSelection() >= 0;
+        removeFavorite->SetEnabled(selected && !busy);
+        connect->SetEnabled(selected && !busy);
+        find->SetEnabled(!busy);
+    }
+    // The address field as a server or share. Shows why not in the status line
+    // and returns false. (No exceptions in this window: on RenkuOS arm64 they
+    // are not caught and would close it.)
+    bool Address(smb::Location& l)
+    {
+        std::string error;
+        if (!smb::Location::TryParse(address->Text(), l, error)) {
+            status->SetText(rsmb::T(error.c_str()));
+            return false;
+        }
+        if (!l.path.empty()) {
+            status->SetText(rsmb::T("Enter a server or share, without a subfolder."));
+            return false;
+        }
+        return true;
+    }
+    void AddFavorite()
+    {
+        smb::Location l;
+        if (!Address(l))
+            return;
+        rsmb::Favorite f { name->Text(), l.host, l.share, user->Text(), domain->Text() };
+        if (f.name.find_first_not_of(" \t") == std::string::npos)
+            f.name = l.share.empty() ? l.host : l.share;
+        settings = rsmb::Load();
+        // The server keeps one login, used by the volume: this one from now on.
+        auto it = std::find_if(settings.servers.begin(), settings.servers.end(),
+            [&](const rsmb::Server& s) { return s.host == f.host; });
+        rsmb::Server r { f.host, f.user, f.domain, f.share };
+        r.autoConnect = reconnect->Value() == B_CONTROL_ON;
+        if (it == settings.servers.end())
+            settings.servers.push_back(r);
+        else {
+            it->user = r.user;
+            it->domain = r.domain;
+            it->autoConnect = r.autoConnect;
+        }
+        if (*password->Text() && rsmb::Password(r, password->Text()) != B_OK) {
+            status->SetText(rsmb::T("Could not store the password in Haiku KeyStore."));
+            return;
+        }
+        auto same = std::find_if(settings.favorites.begin(), settings.favorites.end(),
+            [&](const rsmb::Favorite& v) { return v.name == f.name; });
+        size_t index = same - settings.favorites.begin();
+        if (same == settings.favorites.end())
+            settings.favorites.push_back(f);
+        else
+            *same = f;
+        if (rsmb::Save(settings)) {
+            status->SetText(rsmb::T("Could not save the favorites."));
+            return;
+        }
+        password->SetText("");
+        Reload();
+        favorites->Select(int32(index));
+        status->SetText(rsmb::T("Added to favorites. Double-click it to open it in Tracker."));
+    }
+    void RemoveFavorite()
+    {
+        int32 i = favorites->CurrentSelection();
+        settings = rsmb::Load();
+        if (i < 0 || size_t(i) >= settings.favorites.size())
+            return;
+        settings.favorites.erase(settings.favorites.begin() + i);
+        if (rsmb::Save(settings))
+            status->SetText(rsmb::T("Could not save the favorites."));
+        Reload();
+    }
+    void OpenSelected()
+    {
+        int32 i = favorites->CurrentSelection();
+        if (busy || i < 0 || size_t(i) >= settings.favorites.size())
+            return;
+        if (worker.joinable())
+            worker.join();
+        rsmb::Favorite f = settings.favorites[i];
+        busy = true;
+        UpdateButtons();
+        BString text;
+        text.SetToFormat(rsmb::T("Connecting to %s…"), f.name.c_str());
+        status->SetText(text);
+        BMessenger target(this);
+        worker = std::thread([f, i, target] {
+            BMessage done(Done);
+            done.AddInt32("favorite", i);
+            done.AddString("text", OpenText(OpenFavorite(f), f.name).String());
+            target.SendMessage(&done);
+        });
     }
     void FindServers()
     {
@@ -179,7 +344,7 @@ class Window : public BWindow {
             worker.join();
         busy = true;
         cancel = false;
-        find->SetEnabled(false);
+        UpdateButtons();
         status->SetText(rsmb::T("Searching the network…"));
         BMessenger target(this);
         worker = std::thread([this, target] {
@@ -187,6 +352,7 @@ class Window : public BWindow {
             try {
                 auto nets = smb::LocalNetworks(); // subnets of the connected interfaces
                 size_t found = 0, locked = 0;
+                bool saveFailed = false;
                 smb::Scan(
                     nets, cancel,
                     [&](const std::string& address) {
@@ -196,16 +362,13 @@ class Window : public BWindow {
                                 [&](const rsmb::Server& r) { return r.host == host; })) {
                             current.servers.push_back({ host, "", "", "" });
                             if (rsmb::Save(current))
-                                throw std::runtime_error("Cannot save discovered server.");
+                                saveFailed = true;
                         }
                         ++found;
-                        try {
-                            smb::Location l { host, "", "" };
-                            smb::Client client(l, rsmb::Auth(host));
-                            client.List(l, cancel);
-                        } catch (...) {
+                        std::vector<std::string> shares;
+                        std::string error;
+                        if (smb::ListShares(host, rsmb::Auth(host), shares, error))
                             ++locked;
-                        }
                     },
                     [](uint64_t, uint64_t) { });
                 text = found ? rsmb::TCount("Found 1 server.", "Found %d servers.", found).String()
@@ -214,6 +377,8 @@ class Window : public BWindow {
                     text = text + " "
                         + rsmb::TCount("1 needs a login: select it and enter it.",
                             "%d need a login: select one and enter it.", locked).String();
+                if (saveFailed)
+                    text = rsmb::T("Cannot save discovered server.");
             } catch (const std::exception& e) {
                 text = rsmb::T(e.what());
             }
@@ -224,29 +389,29 @@ class Window : public BWindow {
     }
     void SaveLogin()
     {
-        try {
-            auto l = smb::Location::Parse(address->Text());
-            if (!l.path.empty())
-                throw std::runtime_error("Enter a server or share, without a subfolder.");
-            rsmb::Server r { l.host, user->Text(), domain->Text(), l.share };
-            r.autoConnect = reconnect->Value() == B_CONTROL_ON;
-            settings = rsmb::Load();
-            auto it = std::find_if(settings.servers.begin(), settings.servers.end(),
-                [&](const rsmb::Server& s) { return s.host == r.host; });
-            if (it == settings.servers.end())
-                settings.servers.push_back(r);
-            else
-                *it = r;
-            if (*password->Text() && rsmb::Password(r, password->Text()) != B_OK)
-                throw std::runtime_error("Could not store the password in Haiku KeyStore.");
-            if (rsmb::Save(settings))
-                throw std::runtime_error("Could not save the login.");
-            password->SetText("");
-            Reload();
-            status->SetText(rsmb::T("Saved. Open the server in the R SMB volume on the Desktop."));
-        } catch (const std::exception& e) {
-            status->SetText(rsmb::T(e.what()));
+        smb::Location l;
+        if (!Address(l))
+            return;
+        rsmb::Server r { l.host, user->Text(), domain->Text(), l.share };
+        r.autoConnect = reconnect->Value() == B_CONTROL_ON;
+        settings = rsmb::Load();
+        auto it = std::find_if(settings.servers.begin(), settings.servers.end(),
+            [&](const rsmb::Server& s) { return s.host == r.host; });
+        if (it == settings.servers.end())
+            settings.servers.push_back(r);
+        else
+            *it = r;
+        if (*password->Text() && rsmb::Password(r, password->Text()) != B_OK) {
+            status->SetText(rsmb::T("Could not store the password in Haiku KeyStore."));
+            return;
         }
+        if (rsmb::Save(settings)) {
+            status->SetText(rsmb::T("Could not save the login."));
+            return;
+        }
+        password->SetText("");
+        Reload();
+        status->SetText(rsmb::T("Saved. Open the server in the R SMB volume on the Desktop."));
     }
 
 public:
@@ -272,6 +437,20 @@ public:
         serversLabel->SetFont(be_bold_font);
         BStringView* loginLabel = new BStringView("login-label", rsmb::T("Login"));
         loginLabel->SetFont(be_bold_font);
+        favorites = new BListView("favorites");
+        favorites->SetSelectionMessage(new BMessage(FavoriteSelect));
+        favorites->SetInvocationMessage(new BMessage(FavoriteOpen));
+        favorites->SetToolTip(rsmb::T("Double-click a favorite to open it in Tracker."));
+        BScrollView* favoritesScroll = new BScrollView("favorites-scroll", favorites, 0, false, true);
+        font_height fh;
+        be_plain_font->GetHeight(&fh);
+        favoritesScroll->SetExplicitMinSize(BSize(B_SIZE_UNSET, (fh.ascent + fh.descent + fh.leading + 2) * 4));
+        name = new BTextControl("name", rsmb::T("Name:"), "", nullptr);
+        addFavorite = new BButton("add-favorite", rsmb::T("Add to favorites"), new BMessage(FavoriteAdd));
+        removeFavorite = new BButton("remove-favorite", rsmb::T("Remove"), new BMessage(FavoriteRemove));
+        connect = new BButton("connect", rsmb::T("Connect"), new BMessage(FavoriteOpen));
+        BStringView* favoritesLabel = new BStringView("favorites-label", rsmb::T("Favorites"));
+        favoritesLabel->SetFont(be_bold_font);
         BLayoutBuilder::Group<>(this, B_VERTICAL)
             .SetInsets(B_USE_WINDOW_SPACING)
             .AddGroup(B_HORIZONTAL, B_USE_BIG_SPACING)
@@ -296,6 +475,15 @@ public:
                     .Add(new BStringView("password-note", rsmb::T("Passwords are kept in Haiku KeyStore.")))
                     .AddGlue()
                 .End()
+            .End()
+            .Add(favoritesLabel)
+            .Add(favoritesScroll, 1)
+            .AddGroup(B_HORIZONTAL)
+                .Add(name->CreateLabelLayoutItem())
+                .Add(name->CreateTextViewLayoutItem(), 1)
+                .Add(removeFavorite)
+                .Add(addFavorite)
+                .Add(connect)
             .End()
             .Add(status);
         save->MakeDefault(true);
@@ -337,13 +525,42 @@ public:
             if (!busy)
                 SaveLogin();
             break;
+        case FavoriteSelect: {
+            int32 i = favorites->CurrentSelection();
+            if (i >= 0 && size_t(i) < settings.favorites.size()) {
+                auto& f = settings.favorites[i];
+                name->SetText(f.name.c_str());
+                address->SetText(smb::Location { f.host, f.share, "" }.URL().c_str());
+                user->SetText(f.user.c_str());
+                domain->SetText(f.domain.c_str());
+                for (auto& s : settings.servers)
+                    if (s.host == f.host)
+                        reconnect->SetValue(s.autoConnect ? B_CONTROL_ON : B_CONTROL_OFF);
+                password->SetText("");
+            }
+            UpdateButtons();
+            break;
+        }
+        case FavoriteOpen:
+            OpenSelected();
+            break;
+        case FavoriteAdd:
+            if (!busy)
+                AddFavorite();
+            break;
+        case FavoriteRemove:
+            if (!busy)
+                RemoveFavorite();
+            break;
         case Done: {
             busy = false;
-            find->SetEnabled(true);
             const char* s;
             if (m->FindString("text", &s) == B_OK)
                 status->SetText(s);
             Reload();
+            int32 favorite;
+            if (m->FindInt32("favorite", &favorite) == B_OK)
+                favorites->Select(favorite); // its server's login may have changed
             break;
         }
         default:
@@ -351,21 +568,42 @@ public:
         }
     }
 };
+// RSMB runs as several programs at once - the RSMB --watch login job, the
+// volume's --auth helper, the settings window - so it is not single-launch:
+// with B_SINGLE_LAUNCH the system took the running watcher for the app, and
+// both the settings window and the volume's password lookup quietly handed
+// over to it and quit. One settings window is kept here instead: a second
+// start brings the first one's window to the front.
 class Application : public BApplication {
     Window* window = nullptr;
+    bool forwarded = false;
 
 public:
     Application()
         : BApplication(rsmb::Signature)
     {
+        team_id watcher = rsmb::WatchTeam();
+        BList teams;
+        be_roster->GetAppList(rsmb::Signature, &teams);
+        for (int32 i = 0; i < teams.CountItems() && !forwarded; ++i) {
+            team_id team = team_id(addr_t(teams.ItemAt(i)));
+            if (team == Team() || team == watcher)
+                continue;
+            BMessenger other(nullptr, team);
+            forwarded = other.IsValid() && other.SendMessage(Configure) == B_OK;
+        }
     }
     void ReadyToRun() override
     {
-        if (!window)
+        if (forwarded)
+            PostMessage(B_QUIT_REQUESTED);
+        else if (!window)
             window = new Window;
     }
     void MessageReceived(BMessage* m) override
     {
+        if (m->what == Configure && forwarded)
+            return;
         if (m->what == Configure) {
             if (!window)
                 window = new Window;
@@ -377,7 +615,14 @@ public:
 }
 int main(int argc, char** argv)
 {
-    if (argc == 3 && std::string(argv[1]) == "--auth") {
+    if ((argc == 3 || argc == 4) && std::string(argv[1]) == "--auth") {
+        // From the volume: the answer goes to the pipe it names (see Settings.h).
+        if (argc == 4) {
+            int fd = atoi(argv[3]);
+            if (fd <= STDERR_FILENO || dup2(fd, STDOUT_FILENO) < 0)
+                return 1;
+            close(fd);
+        }
         BApplication helper("application/x-vnd.R-SMB-auth");
         auto a = rsmb::Auth(argv[2]);
         // libbe may print warnings to stdout first; the volume reads only the "auth" line.
@@ -423,8 +668,29 @@ int main(int argc, char** argv)
         }
         if (a == "--disable")
             return SetEnabled(false);
+        if (a == "--open" && argc == 3) {
+            // RSMB --open <favorite name>: as a double-click in Favorites.
+            BApplication helper("application/x-vnd.R-SMB-open");
+            rsmb::Favorite f;
+            for (auto& v : rsmb::Load().favorites)
+                if (v.name == argv[2])
+                    f = v;
+            if (f.host.empty()) {
+                fprintf(stderr, "RSMB: no favorite named %s\n", argv[2]);
+                return 1;
+            }
+            int r = OpenFavorite(f);
+            if (r != Opened)
+                fprintf(stderr, "RSMB: %s\n", OpenText(r, f.name).String());
+            return r;
+        }
         if (a == "--add-server" && argc == 3) {
-            auto l = smb::Location::Parse(argv[2]);
+            smb::Location l;
+            std::string error;
+            if (!smb::Location::TryParse(argv[2], l, error)) {
+                fprintf(stderr, "RSMB: %s\n", error.c_str());
+                return 1;
+            }
             auto s = rsmb::Load();
             s.servers.push_back({ l.host, "", "", l.share });
             return rsmb::Save(s);

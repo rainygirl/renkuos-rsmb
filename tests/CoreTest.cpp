@@ -17,6 +17,10 @@ static void Invalid(const std::string& text)
         rejected = true;
     }
     assert(rejected);
+    // TryParse agrees, without throwing.
+    smb::Location l;
+    std::string error;
+    assert(!smb::Location::TryParse(text, l, error) && !error.empty());
 }
 static void ProbeTest(bool valid, bool fragmented, bool shortReply)
 {

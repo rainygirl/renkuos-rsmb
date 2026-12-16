@@ -49,7 +49,7 @@ VOLUME_FLAGS = -O2 -g -std=c++17 -pthread -fPIC -D_DEFAULT_SOURCE -D_FILE_OFFSET
 VOLUME_CORE = build/volume-Location.o build/volume-Discovery.o build/volume-Client.o
 build/volume-%.o: src/%.cpp | build
 	$(CXX) $(VOLUME_FLAGS) -c $< -o $@
-build/FileSystem.o: src/volume/FileSystem.cpp src/volume/Settings.h src/volume/Paths.h src/NetworkSignature.h | build
+build/FileSystem.o: src/volume/FileSystem.cpp src/volume/Settings.h src/volume/Paths.h src/volume/Reconnect.h src/NetworkSignature.h | build
 	$(CXX) $(VOLUME_FLAGS) -c $< -o $@
 rsmb: build/FileSystem.o $(VOLUME_CORE)
 	$(CXX) -shared -Wl,-soname,_APP_ $^ -Ldeps/userland-runtime -Llib -L/boot/system/lib -luserlandfs_fuse -lsmb2 -lnetwork -lposix_error_mapper -lbe -pthread -o $@

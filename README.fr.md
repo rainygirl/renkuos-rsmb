@@ -70,18 +70,34 @@ curl -fsSL https://raw.githubusercontent.com/rainygirl/renkuos-rappmarket/main/i
 ## Rester connecté
 
 Le volume R SMB est monté à l'ouverture de session. Ensuite, R SMB surveille
-le réseau : quand le Wi-Fi ou le câble revient, ou que l'adresse change, il
-reconnecte de lui-même les serveurs enregistrés, sans faire attendre Tracker.
-Un serveur injoignable est réessayé quelques fois, puis laissé de côté
-jusqu'au prochain changement de réseau. Une notification n'apparaît que si un
-serveur qui était connecté ne peut plus être joint, ou s'il refuse les
+le réseau : quand le Wi-Fi ou le câble revient, que l'adresse change ou que
+l'ordinateur sort de veille, il reconnecte de lui-même les serveurs
+enregistrés, sans faire attendre Tracker. Les partages connectés sont vérifiés
+toutes les quelques minutes : une session coupée par le serveur est remplacée
+avant que vous n'ouvriez un dossier. Un serveur injoignable est réessayé
+quelques fois, puis toutes les dix minutes. Une notification n'apparaît que si
+un serveur qui était connecté ne peut plus être joint, ou s'il refuse les
 identifiants enregistrés.
+
+Un fichier ouvert quand son serveur disparaît ne bloque pas le programme : un
+fichier en lecture reprend quand le serveur revient, un fichier en écriture
+signale tout de suite une erreur, et vous pouvez l'enregistrer à nouveau.
 
 Pour exclure un serveur, ouvrez **Réglages…** dans Préférences > Réseau >
 R SMB, sélectionnez le serveur, désactivez **Connecter à l'ouverture de
 session et après un changement de réseau** et cliquez sur **Enregistrer**.
 Désactiver R SMB à cet endroit désactive tout cela. Ce qu'il a fait est écrit
 dans `~/config/settings/RSMB-watch.log`.
+
+## Favoris
+
+Pour ouvrir d'un double-clic un partage que vous utilisez souvent, ouvrez
+**Réglages…** dans Préférences > Réseau > R SMB, saisissez-le sous la forme
+`smb://serveur/partage` avec l'utilisateur et le mot de passe, donnez-lui un
+**Nom** et cliquez sur **Ajouter aux favoris**. Double-cliquez dessus dans
+**Favoris** (ou sélectionnez-le et cliquez sur **Se connecter**) pour l'ouvrir
+dans Tracker. Les mots de passe restent dans le KeyStore de Haiku ;
+`RSMB --open <nom>` fait de même depuis le Terminal.
 
 ## Licence
 

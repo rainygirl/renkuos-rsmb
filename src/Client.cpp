@@ -59,6 +59,11 @@ void* Connect(const std::string& host, const std::string& share, const Credentia
     auto* c = Attempt(address, share, auth, 1, status, error);
     if (c || auth.user.empty() || auth.password.empty())
         return c;
+    // A server that did not answer will not answer a Kerberos login either:
+    // fail now instead of waiting out the time limit a second time.
+    if (error.find("Timeout") != std::string::npos || error.find("socket error") != std::string::npos
+        || error.find("connect") != std::string::npos)
+        return c;
     // macOS keeps no NTLM hash unless "Windows File Sharing" is on for the account.
     int kerberosStatus;
     std::string kerberosError;
@@ -121,6 +126,50 @@ static void Shares(smb2_context* c, int status, void* data, void* opaque)
     if (status != 0 && result.error.empty())
         result.error = "Share enumeration failed.";
     result.done = true;
+}
+int ListShares(const std::string& host, const Credentials& auth, std::vector<std::string>& names,
+    std::string& error)
+{
+    int status = 0;
+    auto* c = (smb2_context*)Connect(host, "IPC$", auth, status, error);
+    if (!c)
+        return status == -EACCES || status == -EPERM || error.find("LOGON_FAILURE") != std::string::npos
+                || error.find("ACCESS_DENIED") != std::string::npos
+            ? -EACCES
+            : (status < 0 ? status : -EIO);
+    Enumeration result;
+#ifdef LIBSMB2_SRVSVC_V2
+    status = smb2_share_enum_async(c, SMB2_SHARE_INFO_1, Shares, &result);
+#else
+    status = smb2_share_enum_async(c, Shares, &result);
+#endif
+    if (status != 0)
+        result.error = smb2_get_error(c);
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    while (status == 0 && !result.done) {
+        if (std::chrono::steady_clock::now() > deadline) {
+            result.error = "Share listing timed out.";
+            break;
+        }
+        pollfd p { smb2_get_fd(c), (short)smb2_which_events(c), 0 };
+        if (poll(&p, 1, 100) < 0 && errno != EINTR) {
+            result.error = "SMB socket polling failed.";
+            break;
+        }
+        if (smb2_service(c, p.revents) < 0) {
+            result.error = smb2_get_error(c);
+            break;
+        }
+    }
+    // Destroyed while result is alive: pending callbacks can fire during destruction.
+    smb2_destroy_context(c);
+    if (!result.done || !result.error.empty()) {
+        error = result.error.empty() ? "Share enumeration failed." : result.error;
+        return -EIO;
+    }
+    for (auto& e : result.entries)
+        names.push_back(e.name);
+    return 0;
 }
 std::vector<Entry> Client::List(const Location& location, std::atomic<bool>& cancel)
 {

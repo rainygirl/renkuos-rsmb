@@ -20,23 +20,27 @@ static std::string Encode(const std::string& s)
     }
     return out.str();
 }
-static std::string Decode(const std::string& s)
+static bool Decode(const std::string& s, std::string& out, std::string& error)
 {
-    std::string out;
+    out.clear();
     for (size_t i = 0; i < s.size(); ++i) {
         if (s[i] != '%') {
             out += s[i];
             continue;
         }
         if (i + 2 >= s.size() || !std::isxdigit((unsigned char)s[i + 1])
-            || !std::isxdigit((unsigned char)s[i + 2]))
-            throw std::runtime_error("Invalid percent escape in SMB address.");
+            || !std::isxdigit((unsigned char)s[i + 2])) {
+            error = "Invalid percent escape in SMB address.";
+            return false;
+        }
         out += char(std::stoi(s.substr(i + 1, 2), nullptr, 16));
         i += 2;
     }
-    if (!SafeName(out))
-        throw std::runtime_error("Invalid path component.");
-    return out;
+    if (!SafeName(out)) {
+        error = "Invalid path component.";
+        return false;
+    }
+    return true;
 }
 std::string Location::URL() const
 {
@@ -54,22 +58,34 @@ std::string Location::URL() const
 }
 Location Location::Parse(const std::string& input)
 {
+    Location result;
+    std::string error;
+    if (!TryParse(input, result, error))
+        throw std::runtime_error(error);
+    return result;
+}
+bool Location::TryParse(const std::string& input, Location& result, std::string& error)
+{
     std::string s = input;
     if (s.compare(0, 6, "smb://") == 0)
         s.erase(0, 6);
-    Location result;
+    result = Location();
     auto slash = s.find('/');
     result.host = s.substr(0, slash);
-    if (result.host.empty() || result.host.find_first_of("@\\?# \t\r\n%") != std::string::npos)
-        throw std::runtime_error("Enter a server name or IP address. Use the login fields for credentials.");
+    if (result.host.empty() || result.host.find_first_of("@\\?# \t\r\n%") != std::string::npos) {
+        error = "Enter a server name or IP address. Use the login fields for credentials.";
+        return false;
+    }
     if (slash == std::string::npos)
-        return result;
+        return true;
     std::istringstream parts(s.substr(slash + 1));
-    std::string part;
+    std::string part, decoded;
     while (std::getline(parts, part, '/')) {
         if (part.empty())
             continue;
-        part = Decode(part);
+        if (!Decode(part, decoded, error))
+            return false;
+        part = decoded;
         if (result.share.empty())
             result.share = part;
         else {
@@ -78,7 +94,7 @@ Location Location::Parse(const std::string& input)
             result.path += part;
         }
     }
-    return result;
+    return true;
 }
 Location Location::Parent() const
 {

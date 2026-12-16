@@ -1,8 +1,13 @@
 // R SMB virtual volume: /server/share/path -> SMB2/3. No local file mirroring.
+//
+// Failures are returned, never thrown: on RenkuOS arm64 an exception is not
+// caught (it ends the thread that serves the request), and the program that
+// made the request would wait for an answer forever.
 #define FUSE_USE_VERSION 26
 #include <fuse.h>
 #include "Settings.h"
 #include "NetworkSignature.h"
+#include "Reconnect.h"
 #include <smb2/smb2.h>
 #include <smb2/libsmb2.h>
 #include <algorithm>
@@ -20,6 +25,7 @@
 namespace {
 struct Path {
     std::vector<std::string> parts;
+    bool ok = true; // false: a name the volume does not accept (EINVAL)
     explicit Path(const char* s)
     {
         std::string p = s ? s : "";
@@ -31,8 +37,11 @@ struct Path {
             }
             auto j = p.find('/', i);
             auto part = p.substr(i, j - i);
-            if (!smb::SafeName(part) || part.find('\\') != std::string::npos)
-                throw std::invalid_argument("path");
+            if (!smb::SafeName(part) || part.find('\\') != std::string::npos) {
+                ok = false;
+                parts.clear();
+                break;
+            }
             parts.push_back(part);
             if (j == std::string::npos)
                 break;
@@ -51,26 +60,75 @@ struct Path {
     }
     std::string host() const
     {
-        return parts.at(0);
+        return parts.empty() ? std::string() : parts[0];
     }
     std::string share() const
     {
-        return parts.at(1);
+        return parts.size() < 2 ? std::string() : parts[1];
     }
 };
+// Bumped when the network changes or the machine wakes: every session made
+// before is dead, including those still held by open files.
+std::atomic<int> generation(0);
+const bigtime_t kIdle = 30000000; // a session unused this long is checked before use
+const int kEchoTimeout = 5; // s
+const int kRequestTimeout = 12; // s, as smb::Connect sets it
 struct Connection {
     smb2_context* c = nullptr;
     std::mutex lock; // libsmb2 contexts are not thread-safe
-    Connection(const Path& p)
+    std::atomic<bool> broken { false };
+    int made = generation;
+    bigtime_t used = system_time(); // under lock
+    std::string key;
+    bool Dead() const { return broken || made != generation; }
+    // Under lock, before a request. A session left idle may have been dropped
+    // by the server, a NAT or a sleep that the clocks did not show: one echo,
+    // with a short time limit, tells before a real request waits out the long one.
+    bool Alive()
     {
-        int e;
+        if (Dead())
+            return false;
+        bigtime_t now = system_time();
+        if (now - used > kIdle) {
+            smb2_set_timeout(c, kEchoTimeout);
+            int e = smb2_echo(c);
+            smb2_set_timeout(c, kRequestTimeout);
+            if (e) {
+                fprintf(stderr, "R SMB %s: idle session did not answer (%d); a new one\n", key.c_str(), e);
+                fflush(stderr);
+                broken = true;
+                return false;
+            }
+        }
+        used = now;
+        return true;
+    }
+    int status = 0; // of the login, when c is null
+    Connection(const Path& p)
+        : key(p.host() + "/" + p.share())
+    {
         std::string error;
-        c = (smb2_context*)smb::Connect(p.host(), p.share(), rsmb::Auth(p.host()), e, error);
+        bigtime_t started = system_time();
+        int failure;
+        auto auth = rsmb::Auth(p.host(), &failure);
+        bigtime_t authorized = system_time();
+        if (failure) {
+            status = failure;
+            return;
+        }
+        c = (smb2_context*)smb::Connect(p.host(), p.share(), auth, status, error);
+        bigtime_t done = system_time();
+        if (done - started > 3000000) {
+            fprintf(stderr, "R SMB connect %s: slow, login %d ms, session %d ms\n", key.c_str(),
+                int((authorized - started) / 1000), int((done - authorized) / 1000));
+            fflush(stderr);
+        }
         if (!c) {
-            fprintf(stderr, "R SMB connect %s/%s failed (%d): %s\n", p.host().c_str(), p.share().c_str(), e,
+            fprintf(stderr, "R SMB connect %s/%s failed (%d): %s\n", p.host().c_str(), p.share().c_str(), status,
                 error.c_str());
             fflush(stderr);
-            throw e;
+            if (status >= 0 || status == -1)
+                status = -EIO;
         }
     }
     ~Connection()
@@ -80,10 +138,16 @@ struct Connection {
     }
 };
 struct Handle {
+    std::mutex lock; // taken before its session's lock, never after
     std::shared_ptr<Connection> connection;
     smb2fh* file;
     int flags;
     struct stat directory {};
+    std::string path;
+    Handle(std::shared_ptr<Connection> c, smb2fh* f, int flags, const char* path)
+        : connection(std::move(c)), file(f), flags(flags), path(path ? path : "")
+    {
+    }
 };
 // state guards the maps only. Network I/O holds a per-connection lock, so a slow
 // share or directory never blocks cached lookups from Tracker's window thread.
@@ -121,21 +185,25 @@ void Forget()
     attributes.clear();
 }
 ino_t settingsNode = 0;
-// After a network change every session is dead or soon will be: drop them all
-// at once rather than let each one fail on libsmb2's timeout, and look for
-// servers on the new network. Checked at most once a second, from Connect.
+// After a network change, or a wake from sleep, every session is dead or soon
+// will be: drop them all at once - open files' too - rather than let each one
+// fail on libsmb2's timeout, and look for servers on the new network. Checked
+// at most once a second, from Connect.
 void CheckNetwork()
 {
     static std::mutex lock;
     static bigtime_t checked = 0;
     static std::string last;
     static bool known = false;
+    static rsmb::WakeDetector clocks;
+    bool woke;
     {
         std::lock_guard<std::mutex> l(lock);
         bigtime_t now = system_time();
         if (checked && now - checked < 1000000)
             return;
         checked = now;
+        woke = clocks.Sample(now / 1000, real_time_clock_usecs() / 1000);
     }
     std::string now = rsmb::NetworkSignature();
     bool changed;
@@ -145,12 +213,14 @@ void CheckNetwork()
         known = true;
         last = now;
     }
-    if (!changed)
+    if (!changed && !woke)
         return;
-    fprintf(stderr, "R SMB: the network changed; new sessions from here on\n");
+    fprintf(stderr, "R SMB: %s; new sessions from here on\n",
+        changed ? "the network changed" : "woke from sleep");
     fflush(stderr);
     {
         std::lock_guard<std::mutex> l(state);
+        ++generation;
         connections.clear();
         attributes.clear();
     }
@@ -160,8 +230,14 @@ void CheckNetwork()
     }
     wake.notify_all();
 }
-std::shared_ptr<Connection> Connect(const Path& p)
+// The session for p's share, made when there is none; null with the error set
+// when the server cannot be reached or refuses the login.
+std::shared_ptr<Connection> Connect(const Path& p, int& error)
 {
+    if (!p.ok || p.parts.size() < 2) {
+        error = -EINVAL;
+        return nullptr;
+    }
     CheckNetwork();
     std::string key = p.host() + "/" + p.share();
     struct stat config { };
@@ -173,13 +249,17 @@ std::shared_ptr<Connection> Connect(const Path& p)
             connections.clear();
         }
         auto i = connections.find(key);
-        if (i != connections.end())
+        if (i != connections.end() && !i->second->Dead())
             return i->second;
     }
     auto c = std::make_shared<Connection>(p); // may take seconds; keep state free
+    if (!c->c) {
+        error = c->status;
+        return nullptr;
+    }
     std::lock_guard<std::mutex> l(state);
     auto i = connections.find(key);
-    if (i != connections.end())
+    if (i != connections.end() && !i->second->Dead())
         return i->second;
     if (connections.size() > 64)
         connections.clear();
@@ -191,11 +271,98 @@ int Error(int e)
     // On Haiku, POSIX-positive errno values are not Linux's small integers.
     if (e == 0)
         return 0;
-    if (e == -1 || e == -EIO || e == -ECONNRESET || e == -ETIMEDOUT || e == -EPIPE || e == -ENOTCONN) {
-        std::lock_guard<std::mutex> l(state);
-        connections.clear(); // Never reuse a broken session. Do not retry mutations.
-    }
     return e < 0 && e != -1 ? e : -EIO;
+}
+// Forgets a session that is dead, so the next call makes a new one.
+void Drop(const std::shared_ptr<Connection>& c)
+{
+    c->broken = true;
+    std::lock_guard<std::mutex> l(state);
+    auto i = connections.find(c->key);
+    if (i != connections.end() && i->second == c)
+        connections.erase(i);
+}
+// The error of a request on c. Never reuse a broken session; mutations are not
+// retried.
+int Error(int e, const std::shared_ptr<Connection>& c)
+{
+    if (e == -1 || e == -EIO || e == -ECONNRESET || e == -ETIMEDOUT || e == -EPIPE || e == -ENOTCONN)
+        Drop(c);
+    return Error(e);
+}
+// A live session for p, locked. One found dead once its lock is free - a
+// request on it failed meanwhile, or the network changed - is replaced before
+// anything is sent on it, so calls queued behind a stuck request carry on, or
+// fail, at once instead of each waiting out libsmb2's time limit in turn.
+// On failure c is null and error says why.
+struct Session {
+    std::shared_ptr<Connection> c;
+    std::unique_lock<std::mutex> l;
+    int error = 0;
+};
+Session Open(const Path& p)
+{
+    Session s;
+    for (int i = 0; i < 3; ++i) {
+        auto c = Connect(p, s.error);
+        if (!c)
+            return s;
+        std::unique_lock<std::mutex> l(c->lock);
+        if (c->Alive()) {
+            s.c = c;
+            s.l = std::move(l);
+            return s;
+        }
+        l.unlock();
+        Drop(c);
+    }
+    s.error = -ENOTCONN;
+    return s;
+}
+// The session of an open file, locked, with the file's own lock. When that
+// session has died, a file only read is opened again on a new one, so a reader
+// carries on once the server is back. A file open for writing fails at once
+// with EIO instead of waiting: what it wrote before was acknowledged by the
+// server, and the program can save again.
+// On failure error is set and nothing is locked.
+struct FileSession {
+    std::unique_lock<std::mutex> file, session;
+    int error = 0;
+};
+FileSession Lock(Handle* h)
+{
+    FileSession s;
+    s.file = std::unique_lock<std::mutex>(h->lock);
+    s.session = std::unique_lock<std::mutex>(h->connection->lock);
+    if (h->connection->Alive())
+        return s;
+    s.session.unlock();
+    Drop(h->connection);
+    if ((h->flags & O_ACCMODE) != O_RDONLY) {
+        s.file.unlock();
+        s.error = -EIO;
+        return s;
+    }
+    Path p(h->path.c_str());
+    auto fresh = Open(p);
+    smb2fh* f = nullptr;
+    if (fresh.c) {
+        f = smb2_open(fresh.c->c, p.remote().c_str(), O_RDONLY);
+        if (!f)
+            fresh.error = Error(errno > 0 ? -errno : -EIO, fresh.c);
+    }
+    if (!f) {
+        s.file.unlock();
+        s.error = fresh.error ? fresh.error : -EIO;
+        return s;
+    }
+    fprintf(stderr, "R SMB %s: opened %s again on a new session\n", fresh.c->key.c_str(), p.remote().c_str());
+    fflush(stderr);
+    // The old smb2fh belongs to the dead context and goes with it.
+    h->connection = fresh.c;
+    h->file = f;
+    s.session = std::move(fresh.l);
+    return s;
 }
 template <class F> int Guard(F f)
 {
@@ -284,6 +451,8 @@ int GetAttr(const char* path, struct stat* st)
 {
     return Guard([&] {
         Path p(path);
+        if (!p.ok)
+            return -EINVAL;
         if (p.parts.size() < 2) {
             if (p.parts.size() == 1) {
                 bool known;
@@ -293,8 +462,12 @@ int GetAttr(const char* path, struct stat* st)
                     for (auto& d : discovered)
                         known |= d.second == p.host(); // a discovered machine opened by address
                 }
-                for (const auto& server : rsmb::Load().servers)
+                auto saved = rsmb::Load();
+                for (const auto& server : saved.servers)
                     if (server.host == p.host())
+                        known = true;
+                for (const auto& favorite : saved.favorites)
+                    if (favorite.host == p.host())
                         known = true;
                 if (!known)
                     return -ENOENT;
@@ -304,14 +477,16 @@ int GetAttr(const char* path, struct stat* st)
         }
         if (Cached(path, st))
             return 0;
-        auto c = Connect(p);
-        std::lock_guard<std::mutex> l(c->lock);
+        auto session = Open(p);
+        if (!session.c)
+            return session.error;
+        auto& c = session.c;
         smb2_stat_64 s { };
         int e = smb2_stat(c->c, p.remote().c_str(), &s);
         if (e) {
             fprintf(stderr, "R SMB stat failed (%d): %s\n", e, smb2_get_error(c->c));
             fflush(stderr);
-            return Error(e);
+            return Error(e, c);
         }
         Stat(s, st);
         Remember(path, *st);
@@ -326,11 +501,13 @@ int FGetAttr(const char*, struct stat* st, fuse_file_info* fi)
             *st = h->directory;
             return 0;
         }
-        std::lock_guard<std::mutex> l(h->connection->lock);
+        auto l = Lock(h);
+        if (l.error)
+            return l.error;
         smb2_stat_64 s { };
         int e = smb2_fstat(h->connection->c, h->file, &s);
         if (e)
-            return Error(e);
+            return Error(e, h->connection);
         Stat(s, st);
         return 0;
     });
@@ -344,6 +521,8 @@ struct Dir {
 int LoadDirectory(Dir* d)
 {
     Path p(d->path.c_str());
+    if (!p.ok)
+        return -EINVAL;
     const char* path = d->path.c_str();
     d->entries.clear();
         struct stat st;
@@ -358,49 +537,54 @@ int LoadDirectory(Dir* d)
                     if (!covered.count(d.first) && !covered.count(d.second))
                         names.insert(d.first);
             }
-            for (auto& s : rsmb::Load().servers)
+            auto saved = rsmb::Load();
+            for (auto& s : saved.servers)
                 names.insert(s.host);
+            for (auto& f : saved.favorites)
+                names.insert(f.host);
             for (auto& n : names)
                 d->entries.emplace_back(n, st);
         } else if (p.parts.size() == 1) {
-            smb::Location location { p.host(), "", "" };
-            std::atomic<bool> cancel(false);
             std::set<std::string> names;
-            for (auto& s : rsmb::Load().servers)
+            auto saved = rsmb::Load();
+            for (auto& s : saved.servers)
                 if (s.host == p.host() && !s.share.empty())
                     names.insert(s.share);
-            try {
-                smb::Client client(location, rsmb::Auth(p.host()));
-                for (auto& e : client.List(location, cancel))
-                    if (e.name != "IPC$")
-                        names.insert(e.name);
-            } catch (const std::exception& e) {
-                fprintf(stderr, "R SMB share list %s failed: %s\n", p.host().c_str(), e.what());
+            for (auto& f : saved.favorites)
+                if (f.host == p.host() && !f.share.empty())
+                    names.insert(f.share);
+            std::vector<std::string> listed;
+            std::string error;
+            int failure;
+            auto auth = rsmb::Auth(p.host(), &failure);
+            int e = failure ? failure : smb::ListShares(p.host(), auth, listed, error);
+            for (auto& n : listed)
+                if (n != "IPC$")
+                    names.insert(n);
+            if (e) {
+                fprintf(stderr, "R SMB share list %s failed (%d): %s\n", p.host().c_str(), e, error.c_str());
                 fflush(stderr);
                 if (names.empty())
-                    return -EACCES;
+                    return e == -EACCES ? -EACCES : e == -ETIMEDOUT ? -ETIMEDOUT : -EIO;
             }
             for (auto& n : names)
                 d->entries.emplace_back(n, st);
         } else {
-            auto c = Connect(p);
-            std::lock_guard<std::mutex> l(c->lock);
+            auto session = Open(p);
+            if (!session.c)
+                return session.error;
+            auto& c = session.c;
             auto* dir = smb2_opendir(c->c, p.remote().c_str());
             if (!dir)
-                return -EIO;
-            try {
-                while (auto* e = smb2_readdir(c->c, dir))
-                    if (smb::SafeName(e->name)) {
-                        Stat(e->st, &st);
-                        std::string child(path);
-                        if (child.back() != '/') child += '/';
-                        Remember(child + e->name, st);
-                        d->entries.emplace_back(e->name, st);
-                    }
-            } catch (...) {
-                smb2_closedir(c->c, dir);
-                throw;
-            }
+                return Error(-EIO, c);
+            while (auto* e = smb2_readdir(c->c, dir))
+                if (smb::SafeName(e->name)) {
+                    Stat(e->st, &st);
+                    std::string child(path);
+                    if (child.back() != '/') child += '/';
+                    Remember(child + e->name, st);
+                    d->entries.emplace_back(e->name, st);
+                }
             smb2_closedir(c->c, dir);
         }
     d->loaded = true;
@@ -410,14 +594,15 @@ int OpenDir(const char* path, fuse_file_info* fi)
 {
     // Tracker initializes the iterator while holding its window lock. Defer SMB
     // enumeration to readdir, which its population worker calls without that lock.
-    try {
-        Path validate(path);
-        std::unique_ptr<Dir> d(new Dir);
-        d->path = path;
-        fi->fh = (uint64_t)d.release();
-        return 0;
-    } catch (const std::bad_alloc&) { return -ENOMEM; }
-      catch (...) { return -EINVAL; }
+    Path validate(path);
+    if (!validate.ok)
+        return -EINVAL;
+    auto* d = new (std::nothrow) Dir;
+    if (!d)
+        return -ENOMEM;
+    d->path = path;
+    fi->fh = (uint64_t)d;
+    return 0;
 }
 
 int ReadDir(const char*, void* buf, fuse_fill_dir_t fill, off_t offset, fuse_file_info* fi)
@@ -447,6 +632,8 @@ int OpenFile(const char* path, fuse_file_info* fi)
 {
     return Guard([&] {
         Path p(path);
+        if (!p.ok)
+            return -EINVAL;
         struct stat known;
         bool directory = p.parts.size() < 2;
         if (directory)
@@ -456,19 +643,23 @@ int OpenFile(const char* path, fuse_file_info* fi)
         if (directory) {
             if ((fi->flags & O_ACCMODE) != O_RDONLY || (fi->flags & (O_TRUNC | O_CREAT)))
                 return -EISDIR;
-            fi->fh = (uint64_t)new Handle { nullptr, nullptr, fi->flags, known };
+            auto* h = new Handle(nullptr, nullptr, fi->flags, path);
+            h->directory = known;
+            fi->fh = (uint64_t)h;
             return 0;
         }
-        auto c = Connect(p);
-        std::lock_guard<std::mutex> l(c->lock);
+        auto session = Open(p);
+        if (!session.c)
+            return session.error;
+        auto& c = session.c;
         smb2_stat_64 info {};
         int e = smb2_stat(c->c, p.remote().c_str(), &info);
         if (e && e != -ENOENT)
-            return Error(e);
+            return Error(e, c);
         if (!e && info.smb2_type == SMB2_TYPE_DIRECTORY) {
             if ((fi->flags & O_ACCMODE) != O_RDONLY || (fi->flags & (O_TRUNC | O_CREAT)))
                 return -EISDIR;
-            auto* h = new Handle { nullptr, nullptr, fi->flags };
+            auto* h = new Handle(nullptr, nullptr, fi->flags, path);
             Stat(info, &h->directory);
             fi->fh = (uint64_t)h;
             return 0;
@@ -476,17 +667,13 @@ int OpenFile(const char* path, fuse_file_info* fi)
         if (fi->flags & (O_CREAT | O_TRUNC)) Forget();
         auto* f = smb2_open(c->c, p.remote().c_str(), fi->flags);
         if (!f) {
-            fprintf(stderr, "R SMB open failed (flags=%x, errno=%d): %s\n", fi->flags, errno,
+            int failure = errno;
+            fprintf(stderr, "R SMB open failed (flags=%x, errno=%d): %s\n", fi->flags, failure,
                 smb2_get_error(c->c));
             fflush(stderr);
-            return errno > 0 ? -errno : -EIO;
+            return Error(failure > 0 ? -failure : -EIO, c);
         }
-        try {
-            fi->fh = (uint64_t)new Handle { c, f, fi->flags };
-        } catch (...) {
-            smb2_close(c->c, f);
-            throw;
-        }
+        fi->fh = (uint64_t)new Handle(c, f, fi->flags, path);
         fi->direct_io = 1;
         return 0;
     });
@@ -503,8 +690,11 @@ int Release(const char*, fuse_file_info* fi)
         fi->fh = 0;
         if (!h->file)
             return 0;
-        std::lock_guard<std::mutex> l(h->connection->lock);
-        return Error(smb2_close(h->connection->c, h->file));
+        std::lock_guard<std::mutex> file(h->lock);
+        std::lock_guard<std::mutex> session(h->connection->lock);
+        if (!h->connection->Alive())
+            return 0; // the server closed it with its session
+        return Error(smb2_close(h->connection->c, h->file), h->connection);
     });
 }
 int Read(const char*, char* data, size_t size, off_t offset, fuse_file_info* fi)
@@ -514,9 +704,30 @@ int Read(const char*, char* data, size_t size, off_t offset, fuse_file_info* fi)
             return -EINVAL;
         auto* h = (Handle*)fi->fh;
         if (!h->file) return -EISDIR;
-        std::lock_guard<std::mutex> l(h->connection->lock);
-        int n = smb2_pread(h->connection->c, h->file, (uint8_t*)data, std::min<size_t>(size, 65536), offset);
-        return n < 0 ? Error(n) : n;
+        size_t want = std::min<size_t>(size, 65536);
+        bigtime_t started = system_time();
+        int n;
+        bool dropped;
+        {
+            auto l = Lock(h);
+            if (l.error)
+                return l.error;
+            n = smb2_pread(h->connection->c, h->file, (uint8_t*)data, want, offset);
+            if (n >= 0)
+                return n;
+            n = Error(n, h->connection);
+            dropped = h->connection->Dead();
+        }
+        // A read that failed at once on a session the server dropped (it
+        // restarted, or the machine slept) is tried once more on a new one; one
+        // that took the full time limit is not, so a missing server costs one wait.
+        if (!dropped || (h->flags & O_ACCMODE) != O_RDONLY || system_time() - started > 2000000)
+            return n;
+        auto l = Lock(h);
+        if (l.error)
+            return l.error;
+        n = smb2_pread(h->connection->c, h->file, (uint8_t*)data, want, offset);
+        return n < 0 ? Error(n, h->connection) : n;
     });
 }
 int Write(const char*, const char* data, size_t size, off_t offset, fuse_file_info* fi)
@@ -527,12 +738,14 @@ int Write(const char*, const char* data, size_t size, off_t offset, fuse_file_in
             return -EINVAL;
         auto* h = (Handle*)fi->fh;
         if (!h->file) return -EISDIR;
-        std::lock_guard<std::mutex> l(h->connection->lock);
+        auto l = Lock(h);
+        if (l.error)
+            return l.error;
         if (h->flags & O_APPEND) {
             smb2_stat_64 info { };
             int e = smb2_fstat(h->connection->c, h->file, &info);
             if (e)
-                return Error(e);
+                return Error(e, h->connection);
             offset = info.smb2_size;
         }
         size_t done = 0;
@@ -540,7 +753,7 @@ int Write(const char*, const char* data, size_t size, off_t offset, fuse_file_in
             int n = smb2_pwrite(h->connection->c, h->file, (const uint8_t*)data + done,
                 std::min<size_t>(size - done, 65536), offset + done);
             if (n <= 0)
-                return done ? (int)done : (n ? Error(n) : -EIO);
+                return done ? (int)done : (n ? Error(n, h->connection) : -EIO);
             done += n;
         }
         return (int)done;
@@ -552,8 +765,10 @@ int Sync(const char*, int, fuse_file_info* fi)
         auto* h = (Handle*)fi->fh;
         if (!h->file)
             return 0;
-        std::lock_guard<std::mutex> l(h->connection->lock);
-        return Error(smb2_fsync(h->connection->c, h->file));
+        auto l = Lock(h);
+        if (l.error)
+            return l.error;
+        return Error(smb2_fsync(h->connection->c, h->file), h->connection);
     });
 }
 int Flush(const char* p, fuse_file_info* fi)
@@ -565,13 +780,17 @@ int Truncate(const char* path, off_t size)
     return Guard([&] {
         Forget();
         Path p(path);
+        if (!p.ok)
+            return -EINVAL;
         if (p.parts.size() < 3)
             return -EROFS;
         if (size < 0)
             return -EINVAL;
-        auto c = Connect(p);
-        std::lock_guard<std::mutex> l(c->lock);
-        return Error(smb2_truncate(c->c, p.remote().c_str(), size));
+        auto session = Open(p);
+        if (!session.c)
+            return session.error;
+        auto& c = session.c;
+        return Error(smb2_truncate(c->c, p.remote().c_str(), size), c);
     });
 }
 int FTruncate(const char*, off_t size, fuse_file_info* fi)
@@ -583,8 +802,10 @@ int FTruncate(const char*, off_t size, fuse_file_info* fi)
         auto* h = (Handle*)fi->fh;
         if (!h->file)
             return -EISDIR;
-        std::lock_guard<std::mutex> l(h->connection->lock);
-        return Error(smb2_ftruncate(h->connection->c, h->file, size));
+        auto l = Lock(h);
+        if (l.error)
+            return l.error;
+        return Error(smb2_ftruncate(h->connection->c, h->file, size), h->connection);
     });
 }
 int Mkdir(const char* path, mode_t)
@@ -592,11 +813,15 @@ int Mkdir(const char* path, mode_t)
     return Guard([&] {
         Forget();
         Path p(path);
+        if (!p.ok)
+            return -EINVAL;
         if (p.parts.size() < 3)
             return -EROFS;
-        auto c = Connect(p);
-        std::lock_guard<std::mutex> l(c->lock);
-        return Error(smb2_mkdir(c->c, p.remote().c_str()));
+        auto session = Open(p);
+        if (!session.c)
+            return session.error;
+        auto& c = session.c;
+        return Error(smb2_mkdir(c->c, p.remote().c_str()), c);
     });
 }
 int Unlink(const char* path)
@@ -604,11 +829,15 @@ int Unlink(const char* path)
     return Guard([&] {
         Forget();
         Path p(path);
+        if (!p.ok)
+            return -EINVAL;
         if (p.parts.size() < 3)
             return -EROFS;
-        auto c = Connect(p);
-        std::lock_guard<std::mutex> l(c->lock);
-        return Error(smb2_unlink(c->c, p.remote().c_str()));
+        auto session = Open(p);
+        if (!session.c)
+            return session.error;
+        auto& c = session.c;
+        return Error(smb2_unlink(c->c, p.remote().c_str()), c);
     });
 }
 int Rmdir(const char* path)
@@ -616,10 +845,14 @@ int Rmdir(const char* path)
     return Guard([&] {
         Forget();
         Path p(path);
+        if (!p.ok)
+            return -EINVAL;
         if (p.parts.size() < 3)
             return -EROFS;
-        auto c = Connect(p);
-        std::lock_guard<std::mutex> l(c->lock);
+        auto session = Open(p);
+        if (!session.c)
+            return session.error;
+        auto& c = session.c;
         auto* dir = smb2_opendir(c->c, p.remote().c_str());
         if (!dir)
             return -EIO;
@@ -632,7 +865,7 @@ int Rmdir(const char* path)
         smb2_closedir(c->c, dir);
         if (nonempty)
             return -ENOTEMPTY;
-        return Error(smb2_rmdir(c->c, p.remote().c_str()));
+        return Error(smb2_rmdir(c->c, p.remote().c_str()), c);
     });
 }
 int Rename(const char* from, const char* to)
@@ -640,13 +873,17 @@ int Rename(const char* from, const char* to)
     return Guard([&] {
         Forget();
         Path a(from), b(to);
+        if (!a.ok || !b.ok)
+            return -EINVAL;
         if (a.parts.size() < 3 || b.parts.size() < 3)
             return -EROFS;
         if (a.host() != b.host() || a.share() != b.share())
             return -EXDEV;
-        auto c = Connect(a);
-        std::lock_guard<std::mutex> l(c->lock);
-        return Error(smb2_rename(c->c, a.remote().c_str(), b.remote().c_str()));
+        auto session = Open(a);
+        if (!session.c)
+            return session.error;
+        auto& c = session.c;
+        return Error(smb2_rename(c->c, a.remote().c_str(), b.remote().c_str()), c);
     });
 }
 int StatFS(const char* path, struct statvfs* st)
@@ -656,17 +893,21 @@ int StatFS(const char* path, struct statvfs* st)
         st->f_bsize = st->f_frsize = 4096;
         st->f_namemax = 255;
         Path p(path);
+        if (!p.ok)
+            return -EINVAL;
         // Virtual network root spans servers: no meaningful aggregate free-space figure.
         if (p.parts.size() < 2) {
             st->f_blocks = st->f_bfree = st->f_bavail = UINT32_MAX;
             return 0;
         }
-        auto c = Connect(p);
-        std::lock_guard<std::mutex> l(c->lock);
+        auto session = Open(p);
+        if (!session.c)
+            return session.error;
+        auto& c = session.c;
         struct smb2_statvfs s { };
         int e = smb2_statvfs(c->c, p.remote().c_str(), &s);
         if (e)
-            return Error(e);
+            return Error(e, c);
         st->f_bsize = s.f_bsize;
         st->f_frsize = s.f_frsize;
         st->f_blocks = s.f_blocks;
