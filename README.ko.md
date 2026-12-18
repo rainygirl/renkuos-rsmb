@@ -82,6 +82,15 @@ Wi-Fi나 케이블이 다시 연결되거나, 주소가 바뀌거나, 컴퓨터�
 저장**을 누르세요. 그곳에서 R SMB를 끄면 이 기능도 모두 꺼집니다. 한 일은
 `~/config/settings/RSMB-watch.log`에 기록됩니다.
 
+## 서버 찾기
+
+R SMB는 전에 찾은 서버를 기억해 두었다가(`~/config/settings/RSMB_servers`)
+다음 로그인 때 바로 물어봅니다. 그다음 스스로 알리는 서버를 찾습니다. Mac,
+Linux, NAS는 Bonjour(mDNS)로, Windows PC와 Samba는 NetBIOS와 WS-Discovery로
+찾습니다. 이렇게 해서 서버를 하나도 찾지 못했을 때만 네트워크의 모든 주소에
+물어보며, 하루에 한 번까지, 몇 개씩 천천히 물어봅니다. 지금 모든 주소에
+물어보려면 **설정…**에서 **네트워크 전체 검색**을 누르세요.
+
 ## 즐겨찾기
 
 자주 쓰는 공유를 두 번 클릭으로 열려면 환경설정 > 네트워크 > R SMB에서
@@ -100,6 +109,8 @@ RSMB --mount           R SMB 볼륨 마운트 (--unmount로 해제)
 RSMB --enable          R SMB 켜기 (--disable로 끄기)
 RSMB --help            모든 옵션 보기
 RSMB --version         설치된 버전 보기
+RSMB --find-servers    이 네트워크의 서버와 각각 찾은 방법 보기
+RSMB --scan-network    위와 같지만 네트워크의 모든 주소에 물어보기
 ```
 
 옵션 없이 실행하면 설정 창이 열리거나, 이미 열려 있으면 앞으로 나옵니다.

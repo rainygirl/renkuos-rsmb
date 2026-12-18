@@ -89,6 +89,17 @@ session et après un changement de réseau** et cliquez sur **Enregistrer**.
 Désactiver R SMB à cet endroit désactive tout cela. Ce qu'il a fait est écrit
 dans `~/config/settings/RSMB-watch.log`.
 
+## Trouver les serveurs
+
+R SMB retient les serveurs qu'il a déjà trouvés (dans
+`~/config/settings/RSMB_servers`) et les interroge directement à l'ouverture
+de session suivante. Il écoute ensuite les serveurs qui s'annoncent d'eux-mêmes :
+Mac, Linux et NAS par Bonjour (mDNS), PC Windows et Samba par NetBIOS et
+WS-Discovery. Seulement si rien de cela ne trouve de serveur, il interroge
+chaque adresse du réseau, au plus une fois par jour et quelques adresses à la
+fois. Pour interroger toutes les adresses tout de suite, cliquez sur
+**Analyser tout le réseau** dans **Réglages…**.
+
 ## Favoris
 
 Pour ouvrir d'un double-clic un partage que vous utilisez souvent, ouvrez
@@ -109,6 +120,8 @@ RSMB --mount           monte le volume R SMB (--unmount pour le démonter)
 RSMB --enable          active R SMB (--disable pour le désactiver)
 RSMB --help            toutes les options
 RSMB --version         la version installée
+RSMB --find-servers    liste les serveurs de ce réseau et comment chacun a été trouvé
+RSMB --scan-network    de même, en interrogeant chaque adresse du réseau
 ```
 
 Sans option, il ouvre les réglages, ou les met au premier plan.

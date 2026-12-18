@@ -86,6 +86,16 @@ curl -fsSL https://raw.githubusercontent.com/rainygirl/renkuos-rappmarket/main/i
 **ログイン情報を保存** を押します。そこで R SMB を無効にすると、これもすべて
 止まります。動作の記録は `~/config/settings/RSMB-watch.log` にあります。
 
+## サーバーの検索
+
+R SMB は以前に見つけたサーバーを覚えておき(`~/config/settings/RSMB_servers`)、
+次のログイン時に直接問い合わせます。続いて、自分から知らせているサーバーを
+探します。Mac、Linux、NAS は Bonjour(mDNS)で、Windows PC と Samba は NetBIOS と
+WS-Discovery で見つけます。それでもサーバーが 1 台も見つからないときだけ、
+ネットワークのすべてのアドレスに問い合わせます。これは 1 日に 1 回まで、
+数台ずつゆっくり行います。今すぐすべてのアドレスに問い合わせるには、
+**設定…** で **ネットワーク全体を検索** を押してください。
+
 ## お気に入り
 
 よく使う共有をダブルクリックで開けるようにするには、「ネットワーク」設定の R SMB で
@@ -104,6 +114,8 @@ RSMB --mount           R SMB ボリュームをマウント (--unmount で解除
 RSMB --enable          R SMB をオンにする (--disable でオフ)
 RSMB --help            すべてのオプション
 RSMB --version         インストールされているバージョン
+RSMB --find-servers    このネットワークのサーバーと、それぞれの見つけ方を表示
+RSMB --scan-network    同じく、ネットワークのすべてのアドレスに問い合わせる
 ```
 
 オプションなしで実行すると設定が開きます (開いていれば前面に出ます)。

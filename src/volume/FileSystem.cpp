@@ -402,49 +402,95 @@ void Stat(const smb2_stat_64& s, struct stat* st)
     st->st_blksize = 65536;
     st->st_blocks = (st->st_size + 511) / 512;
 }
+// Looks for servers to list at the top of the volume: at mount, after a
+// network change or a wake, and every five minutes. Lightest first (see
+// smb::Discover): the servers seen before and the saved ones, probed
+// directly; mDNS, NetBIOS and WS-Discovery; the whole-network sweep only when
+// none of those found anything and that network was not swept in the last
+// day. (Until 0.6 every pass swept the whole network, every minute: on Wi-Fi
+// that was hundreds of ARP questions each time.)
+const int kPassEvery = 300; // s
+const int64_t kSweepEvery = 24 * 3600; // s
+void DiscoveryPass()
+{
+    auto settings = rsmb::Load();
+    std::vector<smb::Network> nets;
+    if (!smb::TryLocalNetworks(nets))
+        nets.clear();
+    std::vector<std::string> saved, found;
+    for (auto& s : settings.servers)
+        saved.push_back(s.host);
+    bigtime_t started = system_time();
+    auto report = smb::Discover(nets, saved, smb::Sweep::IfNothing, kSweepEvery, stopping,
+        [&](const std::string& h, const std::string& name, const char*) {
+            found.push_back(h); // Discover serializes this callback
+            std::lock_guard<std::mutex> l(hostsLock);
+            if (!name.empty()) {
+                for (auto i = discovered.begin(); i != discovered.end();)
+                    i = i->second == h && i->first != name ? discovered.erase(i) : std::next(i);
+                discovered[name] = h;
+                return;
+            }
+            bool named = false;
+            for (auto& d : discovered)
+                named |= d.second == h;
+            if (!named)
+                discovered[h] = h; // shown by address until its name is known
+        },
+        [](uint64_t, uint64_t) { });
+    std::string networks;
+    for (auto& n : nets)
+        networks += (networks.empty() ? "" : " ") + n.label;
+    fprintf(stderr, "R SMB discovery on %s: %d server(s) in %d ms (%s)\n",
+        networks.empty() ? "no network" : networks.c_str(), int(found.size()),
+        int((system_time() - started) / 1000), report.Summary().c_str());
+    fflush(stderr);
+    // Finder shows names, not addresses: mDNS for Macs and Linux, NetBIOS for Windows.
+    for (auto& address : found) {
+        if (stopping)
+            break;
+        auto name = smb::HostName(address);
+        if (name == address)
+            continue;
+        std::lock_guard<std::mutex> l(hostsLock);
+        for (auto i = discovered.begin(); i != discovered.end();)
+            i = i->second == address && i->first != name ? discovered.erase(i) : std::next(i);
+        discovered[name] = address;
+    }
+    std::set<std::string> covering;
+    for (auto& s : settings.servers) {
+        covering.insert(s.host);
+        covering.insert(smb::ResolveHost(s.host));
+    }
+    std::lock_guard<std::mutex> l(hostsLock);
+    covered = covering;
+}
+time_t CacheChanged()
+{
+    struct stat st { };
+    return stat(smb::DiscoveryCachePath().c_str(), &st) == 0 ? st.st_mtime : 0;
+}
 void ScanLoop()
 {
+    bigtime_t last = 0;
+    time_t cache = 0;
+    bool first = true;
     while (!stopping) {
-        try {
-            auto settings = rsmb::Load();
-            std::vector<std::string> found;
-            auto nets = smb::LocalNetworks(); // subnets of the connected interfaces
-            smb::Scan(
-                nets, stopping,
-                [&](const std::string& h) {
-                    found.push_back(h); // Scan serializes this callback
-                    std::lock_guard<std::mutex> l(hostsLock);
-                    bool named = false;
-                    for (auto& d : discovered)
-                        named |= d.second == h;
-                    if (!named)
-                        discovered[h] = h; // shown by address until its name is known
-                },
-                [](uint64_t, uint64_t) { });
-            // Finder shows names, not addresses: mDNS for Macs and Linux, NetBIOS for Windows.
-            for (auto& address : found) {
-                if (stopping)
-                    break;
-                auto name = smb::HostName(address);
-                if (name == address)
-                    continue;
-                std::lock_guard<std::mutex> l(hostsLock);
-                for (auto i = discovered.begin(); i != discovered.end();)
-                    i = i->second == address && i->first != name ? discovered.erase(i) : std::next(i);
-                discovered[name] = address;
+        // Servers another R SMB program found (the settings window, RSMB
+        // --scan-network) are in the cache: a pass picks them up.
+        bool due = first || rescan.exchange(false) || system_time() - last >= bigtime_t(kPassEvery) * 1000000
+            || CacheChanged() != cache;
+        if (due) {
+            first = false;
+            last = system_time();
+            try {
+                DiscoveryPass();
+            } catch (...) {
             }
-            std::set<std::string> saved;
-            for (auto& s : settings.servers) {
-                saved.insert(s.host);
-                saved.insert(smb::ResolveHost(s.host));
-            }
-            std::lock_guard<std::mutex> l(hostsLock);
-            covered = saved;
-        } catch (...) {
+            cache = CacheChanged();
         }
         std::unique_lock<std::mutex> l(sleepLock);
         wake.wait_for(l, std::chrono::seconds(60), [] { return stopping.load() || rescan.load(); });
-        rescan = false;
     }
 }
 int GetAttr(const char* path, struct stat* st)

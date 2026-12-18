@@ -86,6 +86,16 @@ seleziona il server, disattiva **Connetti all'accesso e dopo i cambi di rete**
 e premi **Salva credenziali**. Disabilitando R SMB lì si disattiva tutto
 questo. Quello che ha fatto è scritto in `~/config/settings/RSMB-watch.log`.
 
+## Trovare i server
+
+R SMB ricorda i server trovati in precedenza (in
+`~/config/settings/RSMB_servers`) e al login successivo li interroga
+direttamente. Poi ascolta i server che si annunciano da soli: Mac, Linux e NAS
+tramite Bonjour (mDNS), PC Windows e Samba tramite NetBIOS e WS-Discovery.
+Solo se così non trova nessun server interroga ogni indirizzo della rete, al
+massimo una volta al giorno e pochi indirizzi alla volta. Per interrogare
+subito ogni indirizzo, premi **Scansiona tutta la rete** in **Impostazioni…**.
+
 ## Preferiti
 
 Per aprire con un doppio clic una condivisione che usi spesso, apri
@@ -105,6 +115,8 @@ RSMB --mount           monta il volume R SMB (--unmount per smontarlo)
 RSMB --enable          attiva R SMB (--disable per disattivarlo)
 RSMB --help            tutte le opzioni
 RSMB --version         la versione installata
+RSMB --find-servers    elenca i server di questa rete e come è stato trovato ognuno
+RSMB --scan-network    lo stesso, interrogando ogni indirizzo della rete
 ```
 
 Senza opzioni apre le impostazioni, o le porta in primo piano.

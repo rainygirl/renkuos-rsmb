@@ -28,7 +28,7 @@
 #include <OS.h>
 #include <image.h>
 namespace {
-constexpr uint32 Scan = 'rscn', Configure = 'rcfg', Save = 'rsav', Select = 'rsel', Done = 'rdon';
+constexpr uint32 Scan = 'rscn', ScanAll = 'rsal', Configure = 'rcfg', Save = 'rsav', Select = 'rsel', Done = 'rdon';
 constexpr uint32 FavoriteSelect = 'rfsl', FavoriteOpen = 'rfop', FavoriteAdd = 'rfad', FavoriteRemove = 'rfrm';
 }
 namespace rsmb {
@@ -213,7 +213,7 @@ class Window : public BWindow {
     BListView* favorites;
     BTextControl *address, *user, *password, *domain, *name;
     BCheckBox* reconnect;
-    BButton *find, *save, *addFavorite, *removeFavorite, *connect;
+    BButton *find, *findAll, *save, *addFavorite, *removeFavorite, *connect;
     BStringView* status;
     rsmb::Settings settings;
     std::thread worker;
@@ -249,6 +249,7 @@ class Window : public BWindow {
         removeFavorite->SetEnabled(selected && !busy);
         connect->SetEnabled(selected && !busy);
         find->SetEnabled(!busy);
+        findAll->SetEnabled(!busy);
     }
     // The address field as a server or share. Shows why not in the status line
     // and returns false. (No exceptions in this window: on RenkuOS arm64 they
@@ -339,7 +340,10 @@ class Window : public BWindow {
             target.SendMessage(&done);
         });
     }
-    void FindServers()
+    // Find servers: the servers seen before, the saved ones, mDNS, NetBIOS and
+    // WS-Discovery; the whole network only when those find nothing. Scan whole
+    // network (all): every address of the network as well.
+    void FindServers(bool all)
     {
         if (busy)
             return;
@@ -348,43 +352,51 @@ class Window : public BWindow {
         busy = true;
         cancel = false;
         UpdateButtons();
-        status->SetText(rsmb::T("Searching the network…"));
+        status->SetText(rsmb::T(all ? "Scanning the whole network…" : "Searching the network…"));
         BMessenger target(this);
-        worker = std::thread([this, target] {
+        worker = std::thread([this, target, all] {
             std::string text;
-            try {
-                auto nets = smb::LocalNetworks(); // subnets of the connected interfaces
-                size_t found = 0, locked = 0;
-                bool saveFailed = false;
-                smb::Scan(
-                    nets, cancel,
-                    [&](const std::string& address) {
-                        auto host = smb::HostName(address); // the name Finder would show
-                        auto current = rsmb::Load();
-                        if (std::none_of(current.servers.begin(), current.servers.end(),
-                                [&](const rsmb::Server& r) { return r.host == host; })) {
-                            current.servers.push_back({ host, "", "", "" });
-                            if (rsmb::Save(current))
-                                saveFailed = true;
-                        }
-                        ++found;
-                        std::vector<std::string> shares;
-                        std::string error;
-                        if (smb::ListShares(host, rsmb::Auth(host), shares, error))
-                            ++locked;
-                    },
-                    [](uint64_t, uint64_t) { });
-                text = found ? rsmb::TCount("Found 1 server.", "Found %d servers.", found).String()
-                             : rsmb::T("No servers on this network. Enter a server address and save it.");
-                if (locked)
-                    text = text + " "
-                        + rsmb::TCount("1 needs a login: select it and enter it.",
-                            "%d need a login: select one and enter it.", locked).String();
-                if (saveFailed)
-                    text = rsmb::T("Cannot save discovered server.");
-            } catch (const std::exception& e) {
-                text = rsmb::T(e.what());
+            std::vector<smb::Network> nets;
+            if (!smb::TryLocalNetworks(nets)) { // subnets of the connected interfaces
+                BMessage done(Done);
+                done.AddString("text", rsmb::T("Cannot read network interfaces."));
+                target.SendMessage(&done);
+                return;
             }
+            std::vector<std::string> saved;
+            for (auto& s : rsmb::Load().servers)
+                saved.push_back(s.host);
+            size_t found = 0, locked = 0;
+            bool saveFailed = false;
+            smb::Discover(
+                nets, saved, all ? smb::Sweep::Always : smb::Sweep::IfNothing, 0, cancel,
+                [&](const std::string& address, const std::string& announced, const char*) {
+                    // The name Finder would show.
+                    auto host = announced.empty() ? smb::HostName(address) : announced;
+                    auto current = rsmb::Load();
+                    if (std::none_of(current.servers.begin(), current.servers.end(),
+                            [&](const rsmb::Server& r) {
+                                return r.host == host || r.host == address || smb::ResolveHost(r.host) == address;
+                            })) {
+                        current.servers.push_back({ host, "", "", "" });
+                        if (rsmb::Save(current))
+                            saveFailed = true;
+                    }
+                    ++found;
+                    std::vector<std::string> shares;
+                    std::string error;
+                    if (smb::ListShares(host, rsmb::Auth(host), shares, error))
+                        ++locked;
+                },
+                [](uint64_t, uint64_t) { });
+            text = found ? rsmb::TCount("Found 1 server.", "Found %d servers.", found).String()
+                         : rsmb::T("No servers on this network. Enter a server address and save it.");
+            if (locked)
+                text = text + " "
+                    + rsmb::TCount("1 needs a login: select it and enter it.",
+                        "%d need a login: select one and enter it.", locked).String();
+            if (saveFailed)
+                text = rsmb::T("Cannot save discovered server.");
             BMessage done(Done);
             done.AddString("text", text.c_str());
             target.SendMessage(&done);
@@ -434,6 +446,9 @@ public:
         reconnect = new BCheckBox("reconnect", rsmb::T("Connect at login and after network changes"), nullptr);
         reconnect->SetValue(B_CONTROL_ON);
         find = new BButton("find", rsmb::T("Find servers"), new BMessage(Scan));
+        find->SetToolTip(rsmb::T("Servers found before, and those that announce themselves"));
+        findAll = new BButton("find-all", rsmb::T("Scan whole network"), new BMessage(ScanAll));
+        findAll->SetToolTip(rsmb::T("Asks every address of this network: slower, and busier on Wi-Fi"));
         save = new BButton("save", rsmb::T("Save login"), new BMessage(Save));
         status = new BStringView("status", rsmb::T("Select a server to enter its login, or add one."));
         BStringView* serversLabel = new BStringView("servers-label", rsmb::T("Servers"));
@@ -460,7 +475,10 @@ public:
                 .AddGroup(B_VERTICAL)
                     .Add(serversLabel)
                     .Add(serversScroll = new BScrollView("scroll", servers, 0, false, true), 1)
-                    .Add(find)
+                    .AddGroup(B_HORIZONTAL)
+                        .Add(find)
+                        .Add(findAll)
+                    .End()
                 .End()
                 .AddGroup(B_VERTICAL)
                     .Add(loginLabel)
@@ -509,7 +527,10 @@ public:
     {
         switch (m->what) {
         case Scan:
-            FindServers();
+            FindServers(false);
+            break;
+        case ScanAll:
+            FindServers(true);
             break;
         case Select: {
             int32 i = servers->CurrentSelection();
@@ -638,6 +659,10 @@ void Usage(FILE* out)
           "With no option, opens R SMB settings (or brings them to the front).\n"
           "\n"
           "  --open <name>          open the favorite <name> in Tracker\n"
+          "  --find-servers         list the SMB servers on this network: those found\n"
+          "                         before, saved, or announced (mDNS, NetBIOS,\n"
+          "                         WS-Discovery); every address only if none answer\n"
+          "  --scan-network         the same, and ask every address of the network\n"
           "  --add-server <smb://server[/share]>\n"
           "                         add a server to the saved servers\n"
           "  --auto <server> on|off connect that saved server at login and after\n"
@@ -736,6 +761,35 @@ int main(int argc, char** argv)
             if (r != Opened)
                 fprintf(stderr, "RSMB: %s\n", OpenText(r, f.name).String());
             return r;
+        }
+        if ((a == "--find-servers" || a == "--scan-network") && argc == 2) {
+            // Prints address, name and how it was found; the volume lists them too.
+            std::vector<smb::Network> nets;
+            if (!smb::TryLocalNetworks(nets)) {
+                fprintf(stderr, "RSMB: cannot read network interfaces\n");
+                return 1;
+            }
+            std::vector<std::string> saved;
+            for (auto& s : rsmb::Load().servers)
+                saved.push_back(s.host);
+            std::atomic<bool> stop(false);
+            std::vector<std::pair<std::string, std::string>> found;
+            auto report = smb::Discover(nets, saved,
+                a == "--scan-network" ? smb::Sweep::Always : smb::Sweep::IfNothing, 0, stop,
+                [&](const std::string& address, const std::string&, const char* how) {
+                    found.push_back({ address, how });
+                },
+                [](uint64_t, uint64_t) { });
+            for (auto& f : found) {
+                auto name = smb::HostName(f.first);
+                printf("%s\t%s\t%s\n", f.first.c_str(), name == f.first ? "-" : name.c_str(), f.second.c_str());
+            }
+            std::string networks;
+            for (auto& n : nets)
+                networks += (networks.empty() ? "" : " ") + n.label;
+            fprintf(stderr, "RSMB: %s: %s\n", networks.empty() ? "no network" : networks.c_str(),
+                report.Summary().c_str());
+            return found.empty() ? 1 : 0;
         }
         if (a == "--add-server" && argc == 3) {
             smb::Location l;

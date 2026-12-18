@@ -3,6 +3,9 @@
 #include <arpa/inet.h>
 #include <cctype>
 #include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
 #include <chrono>
 #include <cstring>
 #include <fcntl.h>
@@ -13,6 +16,7 @@
 #include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <random>
 #include <set>
 #include <stdexcept>
 #include <sys/socket.h>
@@ -47,12 +51,12 @@ Network ParseNetwork(const std::string& cidr)
     }
     return { cidr, first, last };
 }
-std::vector<Network> LocalNetworks()
+bool TryLocalNetworks(std::vector<Network>& result)
 {
+    result.clear();
     ifaddrs* interfaces = nullptr;
     if (getifaddrs(&interfaces) != 0)
-        throw std::runtime_error("Cannot read network interfaces.");
-    std::vector<Network> result;
+        return false;
     std::set<uint32_t> seen;
     for (auto* p = interfaces; p; p = p->ifa_next) {
         if (!p->ifa_addr || !p->ifa_netmask || p->ifa_addr->sa_family != AF_INET || !(p->ifa_flags & IFF_UP)
@@ -60,6 +64,8 @@ std::vector<Network> LocalNetworks()
             continue;
         uint32_t ip = ntohl(((sockaddr_in*)p->ifa_addr)->sin_addr.s_addr);
         uint32_t mask = ntohl(((sockaddr_in*)p->ifa_netmask)->sin_addr.s_addr);
+        if (ip == 0)
+            continue; // not configured yet (DHCP still asking)
         // Very large LANs are bounded to the local /24; a different CIDR can be entered explicitly.
         if ((~mask) > 4095)
             mask = 0xffffff00u;
@@ -77,7 +83,22 @@ std::vector<Network> LocalNetworks()
         result.push_back({ label, first, last });
     }
     freeifaddrs(interfaces);
+    return true;
+}
+std::vector<Network> LocalNetworks()
+{
+    std::vector<Network> result;
+    if (!TryLocalNetworks(result))
+        throw std::runtime_error("Cannot read network interfaces.");
     return result;
+}
+uint32_t BroadcastAddress(const Network& network)
+{
+    auto slash = network.label.rfind('/');
+    if (slash == std::string::npos)
+        return 0;
+    int bits = atoi(network.label.c_str() + slash + 1);
+    return bits >= 31 || bits <= 0 ? 0 : network.last + 1;
 }
 bool ProbeSMB(const std::string& host, uint16_t port, int timeoutMs)
 {
@@ -170,53 +191,6 @@ bool IsSMBNegotiateResponse(const uint8_t* reply, size_t length)
     return reply[0] == 0 && frameSize >= 64 && !memcmp(reply + 4, "\xfeSMB", 4) && reply[8] == 64
         && reply[9] == 0 && reply[16] == 0 && reply[17] == 0 && (reply[20] & 1) && reply[12] == 0
         && reply[13] == 0 && reply[14] == 0 && reply[15] == 0;
-}
-void Scan(const std::vector<Network>& networks, std::atomic<bool>& cancel, const Found& found,
-    const Progress& progress)
-{
-    std::set<uint32_t> unique;
-    for (auto& n : networks)
-        for (uint64_t i = n.first; i <= n.last; ++i)
-            unique.insert((uint32_t)i);
-    std::vector<uint32_t> addresses(unique.begin(), unique.end());
-    std::atomic<size_t> next { 0 };
-    size_t done = 0;
-    std::mutex callbacks;
-    std::vector<std::thread> threads;
-    std::atomic<bool> failed { false };
-    std::exception_ptr error;
-    try {
-        for (size_t i = 0; i < std::min(size_t(24), addresses.size()); ++i)
-            threads.emplace_back([&] {
-                try {
-                    while (!cancel && !failed) {
-                        size_t index = next++;
-                        if (index >= addresses.size())
-                            break;
-                        std::string host = IP(addresses[index]);
-                        bool smb = ProbeSMB(host);
-                        std::lock_guard<std::mutex> lock(callbacks);
-                        if (smb && !cancel)
-                            found(host);
-                        progress(++done, addresses.size());
-                    }
-                } catch (...) {
-                    std::lock_guard<std::mutex> lock(callbacks);
-                    if (!error)
-                        error = std::current_exception();
-                    failed = true;
-                }
-            });
-    } catch (...) {
-        failed = true;
-        for (auto& thread : threads)
-            thread.join();
-        throw;
-    }
-    for (auto& thread : threads)
-        thread.join();
-    if (error)
-        std::rethrow_exception(error);
 }
 static std::string Lower(std::string s)
 {
@@ -508,5 +482,694 @@ std::string HostName(const std::string& address)
     if (announced)
         names[address] = name;
     return name;
+}
+
+// ---- Lighter discovery: the cache, mDNS/DNS-SD, NetBIOS, WS-Discovery, ARP ----
+
+static int64_t Now()
+{
+    return (int64_t)time(nullptr);
+}
+static bool ParseIP(const std::string& text, uint32_t& ip)
+{
+    in_addr a;
+    if (inet_pton(AF_INET, text.c_str(), &a) != 1)
+        return false;
+    ip = ntohl(a.s_addr);
+    return true;
+}
+static bool OnNetworks(const std::vector<Network>& networks, uint32_t ip)
+{
+    for (auto& n : networks)
+        if (ip >= n.first && ip <= n.last)
+            return true;
+    return false;
+}
+static std::string HexText(const std::string& s)
+{
+    static const char* d = "0123456789abcdef";
+    std::string o;
+    for (unsigned char c : s) {
+        o += d[c >> 4];
+        o += d[c & 15];
+    }
+    return o.empty() ? "-" : o;
+}
+static bool UnhexText(const std::string& s, std::string& o)
+{
+    o.clear();
+    if (s == "-")
+        return true;
+    if (s.size() % 2)
+        return false;
+    for (size_t i = 0; i < s.size(); i += 2) {
+        auto a = std::string("0123456789abcdef").find(s[i]), b = std::string("0123456789abcdef").find(s[i + 1]);
+        if (a > 15 || b > 15)
+            return false;
+        o += char(a * 16 + b);
+    }
+    return true;
+}
+
+#ifdef __HAIKU__
+// The kernel's ARP table, as the arp command reads it (headers/private/net/arp_control.h).
+extern "C" int32_t _kern_generic_syscall(const char* subsystem, uint32_t function, void* buffer, size_t size);
+namespace {
+struct ArpControl {
+    in_addr_t address;
+    uint8_t ethernet[6];
+    uint32_t flags;
+    uint32_t cookie;
+};
+const uint32_t kArpGetEntries = 3, kArpLocal = 0x01, kArpReject = 0x02, kArpValid = 0x10;
+}
+// Addresses that answered ARP (valid), and those that did not (rejected).
+// False when the table cannot be read.
+static bool ArpTable(std::set<uint32_t>* valid, std::set<uint32_t>* rejected)
+{
+    ArpControl c { };
+    c.cookie = 0;
+    bool any = false;
+    for (int i = 0; i < 4096; ++i) {
+        if (_kern_generic_syscall("network/arp", kArpGetEntries, &c, sizeof(c)) != 0)
+            break;
+        any = true;
+        uint32_t ip = ntohl(c.address);
+        if (c.flags & kArpLocal)
+            continue; // this computer's own address
+        if ((c.flags & kArpValid) && valid)
+            valid->insert(ip);
+        else if ((c.flags & kArpReject) && rejected)
+            rejected->insert(ip);
+    }
+    // An empty table reads like an unreadable one; with an interface up there
+    // is always at least the computer's own (local) entry.
+    return any;
+}
+#else
+static bool ArpTable(std::set<uint32_t>*, std::set<uint32_t>*)
+{
+    return false;
+}
+#endif
+
+// Probes hosts for SMB, at most threads at a time; ok() gets each that answered,
+// one call at a time. Exceptions from ok() are passed on after every thread ended.
+static void ProbeAll(const std::vector<std::string>& hosts, size_t threads, std::atomic<bool>& cancel,
+    const std::function<void(const std::string&)>& ok, const std::function<void()>& each = nullptr)
+{
+    std::atomic<size_t> next { 0 };
+    std::mutex callbacks;
+    std::vector<std::thread> pool;
+    std::atomic<bool> failed { false };
+    std::exception_ptr error;
+    auto work = [&] {
+        try {
+            while (!cancel && !failed) {
+                size_t index = next++;
+                if (index >= hosts.size())
+                    break;
+                bool smb = ProbeSMB(hosts[index]);
+                std::lock_guard<std::mutex> lock(callbacks);
+                if (smb && !cancel)
+                    ok(hosts[index]);
+                if (each)
+                    each();
+            }
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(callbacks);
+            if (!error)
+                error = std::current_exception();
+            failed = true;
+        }
+    };
+    size_t n = std::min(threads, hosts.size());
+    for (size_t i = 0; i < n; ++i) {
+        try {
+            pool.emplace_back(work);
+        } catch (...) {
+            break; // no more threads: the ones started do the rest
+        }
+    }
+    if (pool.empty() && !hosts.empty())
+        work();
+    for (auto& t : pool)
+        t.join();
+    if (error)
+        std::rethrow_exception(error);
+}
+
+const size_t kSweepThreads = 4; // was 24: a sweep no longer floods a slow Wi-Fi link
+
+void Scan(const std::vector<Network>& networks, std::atomic<bool>& cancel, const Found& found,
+    const Progress& progress)
+{
+    std::set<uint32_t> unique;
+    for (auto& n : networks)
+        for (uint64_t i = n.first; i <= n.last; ++i)
+            unique.insert((uint32_t)i);
+    std::vector<uint32_t> addresses(unique.begin(), unique.end());
+    uint64_t total = addresses.size() * 2, done = 0;
+    std::set<uint32_t> live, dead;
+    if (!ArpTable(&live, &dead)) {
+        // No ARP table to read (not Haiku): probe every address, a few at a time.
+        std::vector<std::string> hosts;
+        for (auto a : addresses)
+            hosts.push_back(IP(a));
+        ProbeAll(hosts, kSweepThreads, cancel, found, [&] { progress(std::min(done += 2, total), total); });
+        return;
+    }
+    // One small datagram to each address (a NetBIOS node status question) makes
+    // the kernel ask ARP for it; only the addresses that answered ARP are then
+    // probed over TCP. An address with a fresh rejected entry is skipped.
+    std::set<uint32_t> probed;
+    std::vector<std::string> batch;
+    auto take = [&] {
+        std::set<uint32_t> now;
+        ArpTable(&now, nullptr);
+        batch.clear();
+        for (auto a : now)
+            if (unique.count(a) && probed.insert(a).second)
+                batch.push_back(IP(a));
+    };
+    auto probe = [&] {
+        ProbeAll(batch, kSweepThreads, cancel, found, [&] { progress(std::min(++done, total), total); });
+    };
+    take(); // hosts already known to ARP need no question
+    probe();
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd >= 0) {
+        fcntl(fd, F_SETFL, O_NONBLOCK);
+        auto packet = NetBIOSPacket(0, NetBIOSName("*", 0, '\0'), 0x21);
+        for (auto a : addresses) {
+            if (cancel)
+                break;
+            if (!probed.count(a) && !dead.count(a)) {
+                sockaddr_in to { };
+                to.sin_family = AF_INET;
+                to.sin_port = htons(137);
+                to.sin_addr.s_addr = htonl(a);
+                sendto(fd, packet.data(), packet.size(), 0, (const sockaddr*)&to, sizeof(to));
+                usleep(15000); // about 65 ARP questions a second
+            }
+            progress(std::min(++done, total), total);
+        }
+    }
+    // ARP asks again every second, five times; a dozing Wi-Fi host answers late.
+    for (int wait : { 1500, 1500, 2500 }) {
+        if (cancel)
+            break;
+        usleep(wait * 1000);
+        take();
+        probe();
+    }
+    if (fd >= 0)
+        close(fd);
+    progress(total, total);
+}
+
+std::string DiscoveryCachePath()
+{
+    if (const char* path = getenv("RSMB_DISCOVERY_CACHE"))
+        if (*path)
+            return path;
+#ifdef __HAIKU__
+    // B_USER_SETTINGS_DIRECTORY, where RSMB_volume.conf is too.
+    return "/boot/home/config/settings/RSMB_servers";
+#else
+    const char* home = getenv("HOME");
+    return std::string(home ? home : ".") + "/.rsmb_servers";
+#endif
+}
+DiscoveryCache LoadDiscoveryCache(const std::string& path)
+{
+    DiscoveryCache cache;
+    FILE* f = fopen(path.c_str(), "r");
+    if (!f)
+        return cache;
+    char line[1024];
+    while (fgets(line, sizeof(line), f)) {
+        char kind[16], a[256], b[512];
+        long long when = 0;
+        uint32_t ip;
+        if (sscanf(line, "%15s %255s %511s %lld", kind, a, b, &when) == 4 && !strcmp(kind, "server")) {
+            KnownServer s;
+            s.address = a;
+            s.seen = when;
+            if (ParseIP(s.address, ip) && UnhexText(b, s.name) && (s.name.empty() || SafeName(s.name)))
+                cache.servers.push_back(s);
+        } else if (sscanf(line, "%15s %255s %lld", kind, a, &when) == 3 && !strcmp(kind, "swept"))
+            cache.sweeps.push_back({ a, when });
+    }
+    fclose(f);
+    return cache;
+}
+bool SaveDiscoveryCache(const std::string& path, const DiscoveryCache& cache)
+{
+    std::string tmp = path + ".XXXXXX";
+    int fd = mkstemp(&tmp[0]);
+    if (fd < 0)
+        return false;
+    FILE* f = fdopen(fd, "w");
+    if (!f) {
+        close(fd);
+        unlink(tmp.c_str());
+        return false;
+    }
+    fprintf(f, "# R SMB: SMB servers found on the networks of this computer (address, name, last seen)\n");
+    for (auto& s : cache.servers)
+        fprintf(f, "server %s %s %lld\n", s.address.c_str(), HexText(s.name).c_str(), (long long)s.seen);
+    for (auto& s : cache.sweeps)
+        fprintf(f, "swept %s %lld\n", s.first.c_str(), (long long)s.second);
+    bool ok = fflush(f) == 0;
+    if (fclose(f) != 0)
+        ok = false;
+    if (!ok || rename(tmp.c_str(), path.c_str()) != 0) {
+        unlink(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+
+// Calls each record of a DNS message (answers, authority, additional) with its
+// owner, type and RDATA place. False on malformed data.
+static bool Records(const uint8_t* m, size_t length,
+    const std::function<void(const std::string& owner, unsigned type, size_t offset, size_t size)>& each)
+{
+    if (length < 12)
+        return false;
+    size_t offset = 12;
+    unsigned questions = (m[4] << 8) | m[5];
+    unsigned records = ((m[6] << 8) | m[7]) + ((m[8] << 8) | m[9]) + ((m[10] << 8) | m[11]);
+    for (unsigned i = 0; i < questions; ++i) {
+        std::string ignored;
+        if (!ReadName(m, length, offset, ignored) || (offset += 4) > length)
+            return false;
+    }
+    for (unsigned i = 0; i < records; ++i) {
+        std::string owner;
+        if (!ReadName(m, length, offset, owner) || offset + 10 > length)
+            return false;
+        unsigned type = (m[offset] << 8) | m[offset + 1];
+        unsigned size = (m[offset + 8] << 8) | m[offset + 9];
+        offset += 10;
+        if (offset + size > length)
+            return false;
+        each(Lower(owner), type, offset, size);
+        offset += size;
+    }
+    return true;
+}
+static const char* const kSMBService = "_smb._tcp.local";
+std::vector<Announced> ParseServiceAnswer(const uint8_t* m, size_t length, const std::string& source)
+{
+    std::vector<Announced> result;
+    if (length < 12 || !(m[2] & 0x80))
+        return result;
+    std::vector<std::string> instances;
+    std::map<std::string, std::string> targets, addresses;
+    bool ok = Records(m, length, [&](const std::string& owner, unsigned type, size_t offset, size_t size) {
+        std::string name;
+        size_t at = offset;
+        if (type == 12 && owner == kSMBService && ReadName(m, length, at, name))
+            instances.push_back(Lower(name));
+        else if (type == 33 && size > 6) {
+            at = offset + 6; // priority, weight, port
+            if (ReadName(m, length, at, name))
+                targets[owner] = name;
+        } else if (type == 1 && size == 4) {
+            char text[INET_ADDRSTRLEN];
+            if (inet_ntop(AF_INET, m + offset, text, sizeof(text)))
+                addresses[owner] = text;
+        }
+    });
+    if (!ok)
+        return result;
+    for (auto& instance : instances) {
+        Announced a;
+        auto t = targets.find(instance);
+        if (t != targets.end()) {
+            a.name = t->second;
+            while (!a.name.empty() && a.name.back() == '.')
+                a.name.pop_back();
+            auto i = addresses.find(Lower(a.name));
+            if (i != addresses.end())
+                a.address = i->second;
+            std::string lower = Lower(a.name);
+            if (!SafeName(a.name) || lower.size() <= 6 || lower.compare(lower.size() - 6, 6, ".local") != 0)
+                a.name.clear();
+        }
+        if (a.address.empty())
+            a.address = source;
+        result.push_back(a);
+    }
+    return result;
+}
+std::vector<std::string> ParseNameQueryAnswer(const uint8_t* m, size_t length)
+{
+    std::vector<std::string> result;
+    size_t offset = 12;
+    std::string ignored;
+    if (length < 12 || !(m[2] & 0x80) || (m[3] & 0x0f) || ((m[6] << 8) | m[7]) == 0
+        || !ReadName(m, length, offset, ignored) || offset + 10 > length)
+        return result;
+    size_t size = (m[offset + 8] << 8) | m[offset + 9];
+    offset += 10;
+    for (size_t at = offset; at + 6 <= offset + size && at + 6 <= length; at += 6) {
+        char text[INET_ADDRSTRLEN];
+        if (inet_ntop(AF_INET, m + at + 2, text, sizeof(text)) && strcmp(text, "0.0.0.0"))
+            result.push_back(text);
+    }
+    return result;
+}
+
+// Sends every packet at once from one socket, and again after a while, and
+// passes every reply that arrives in time to each, with its sender.
+static void Collect(const std::vector<std::pair<sockaddr_in, std::vector<uint8_t>>>& packets, int timeoutMs,
+    const std::function<void(const uint8_t*, size_t, const std::string&)>& each)
+{
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0)
+        return;
+    int on = 1;
+    setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &on, sizeof(on));
+    unsigned char ttl = 255;
+    setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl));
+    auto start = std::chrono::steady_clock::now();
+    auto deadline = start + std::chrono::milliseconds(timeoutMs);
+    auto again = start + std::chrono::milliseconds(timeoutMs / 3);
+    bool repeated = false;
+    for (auto& p : packets)
+        sendto(fd, p.second.data(), p.second.size(), 0, (const sockaddr*)&p.first, sizeof(p.first));
+    for (;;) {
+        auto now = std::chrono::steady_clock::now();
+        if (now >= deadline)
+            break;
+        if (!repeated && now >= again) {
+            repeated = true; // one more time, for a datagram lost on Wi-Fi
+            for (auto& p : packets)
+                sendto(fd, p.second.data(), p.second.size(), 0, (const sockaddr*)&p.first, sizeof(p.first));
+        }
+        auto until = repeated ? deadline : std::min(deadline, again);
+        int left = (int)std::chrono::duration_cast<std::chrono::milliseconds>(until - now).count();
+        pollfd p { fd, POLLIN, 0 };
+        if (poll(&p, 1, std::max(left, 1)) <= 0)
+            continue;
+        uint8_t m[4096];
+        sockaddr_in from { };
+        socklen_t size = sizeof(from);
+        ssize_t got = recvfrom(fd, m, sizeof(m), 0, (sockaddr*)&from, &size);
+        char text[INET_ADDRSTRLEN];
+        if (got > 0 && inet_ntop(AF_INET, &from.sin_addr, text, sizeof(text)))
+            each(m, got, text);
+    }
+    close(fd);
+}
+static sockaddr_in Destination(uint32_t ip, uint16_t port)
+{
+    sockaddr_in a { };
+    a.sin_family = AF_INET;
+    a.sin_port = htons(port);
+    a.sin_addr.s_addr = htonl(ip);
+    return a;
+}
+static std::vector<uint8_t> Question(const std::string& name, uint16_t type)
+{
+    std::vector<uint8_t> query { 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0 };
+    size_t start = 0;
+    while (start < name.size()) {
+        size_t dot = name.find('.', start);
+        if (dot == std::string::npos)
+            dot = name.size();
+        query.push_back((uint8_t)(dot - start));
+        query.insert(query.end(), name.begin() + start, name.begin() + dot);
+        start = dot + 1;
+    }
+    query.insert(query.end(), { 0, (uint8_t)(type >> 8), (uint8_t)type, 0x80, 1 }); // QU: answer unicast
+    return query;
+}
+// DNS-SD browse for SMB services (Macs, Linux and NAS with Avahi or Bonjour).
+static std::vector<Announced> BrowseMulticastDNS(int timeoutMs)
+{
+    std::vector<Announced> found;
+    Collect({ { Destination(0xe00000fb, 5353), Question(kSMBService, 12) } }, timeoutMs,
+        [&](const uint8_t* m, size_t length, const std::string& from) {
+            for (auto& a : ParseServiceAnswer(m, length, from))
+                found.push_back(a);
+        });
+    return found;
+}
+// NetBIOS name queries broadcast on each network (Windows, Samba's nmbd): the
+// wildcard name, the default workgroup and the browse masters' name.
+static std::vector<std::string> BroadcastNetBIOS(const std::vector<Network>& networks, int timeoutMs)
+{
+    std::vector<std::pair<sockaddr_in, std::vector<uint8_t>>> packets;
+    std::vector<std::vector<uint8_t>> questions {
+        NetBIOSPacket(0x0110, NetBIOSName("*", 0x00, '\0'), 0x20),
+        NetBIOSPacket(0x0110, NetBIOSName("WORKGROUP", 0x00, ' '), 0x20),
+        NetBIOSPacket(0x0110, NetBIOSName("\x01\x02__MSBROWSE__\x02", 0x01, ' '), 0x20),
+    };
+    std::set<uint32_t> targets { INADDR_BROADCAST };
+    for (auto& n : networks)
+        if (uint32_t b = BroadcastAddress(n))
+            targets.insert(b);
+    uint16_t id = 0x5253;
+    for (auto t : targets)
+        for (auto q : questions) {
+            q[0] = (uint8_t)(id >> 8);
+            q[1] = (uint8_t)id++;
+            packets.push_back({ Destination(t, 137), q });
+        }
+    std::vector<std::string> found;
+    Collect(packets, timeoutMs, [&](const uint8_t* m, size_t length, const std::string& from) {
+        auto answer = ParseNameQueryAnswer(m, length);
+        if (answer.empty())
+            return;
+        found.push_back(from);
+        for (auto& a : answer)
+            found.push_back(a);
+    });
+    return found;
+}
+// WS-Discovery probe (Windows' network discovery, wsdd on Samba servers).
+static std::vector<std::string> ProbeWSDiscovery(int timeoutMs)
+{
+    std::random_device random;
+    char id[40];
+    snprintf(id, sizeof(id), "%08x-%04x-4%03x-8%03x-%04x%08x", (unsigned)random(), (unsigned)random() & 0xffff,
+        (unsigned)random() & 0xfff, (unsigned)random() & 0xfff, (unsigned)random() & 0xffff, (unsigned)random());
+    std::string probe = std::string("<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+        "<soap:Envelope xmlns:soap=\"http://www.w3.org/2003/05/soap-envelope\" "
+        "xmlns:wsa=\"http://schemas.xmlsoap.org/ws/2004/08/addressing\" "
+        "xmlns:wsd=\"http://schemas.xmlsoap.org/ws/2005/04/discovery\" "
+        "xmlns:wsdp=\"http://schemas.xmlsoap.org/ws/2006/02/devprof\"><soap:Header>"
+        "<wsa:To>urn:schemas-xmlsoap-org:ws:2005:04:discovery</wsa:To>"
+        "<wsa:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</wsa:Action>"
+        "<wsa:MessageID>urn:uuid:") + id + "</wsa:MessageID></soap:Header><soap:Body><wsd:Probe>"
+        "<wsd:Types>wsdp:Device</wsd:Types></wsd:Probe></soap:Body></soap:Envelope>";
+    std::vector<std::string> found;
+    Collect({ { Destination(0xeffffffa, 3702), std::vector<uint8_t>(probe.begin(), probe.end()) } }, timeoutMs,
+        [&](const uint8_t* m, size_t length, const std::string& from) {
+            std::string reply((const char*)m, length);
+            if (reply.find("ProbeMatches") != std::string::npos)
+                found.push_back(from);
+        });
+    return found;
+}
+
+std::string DiscoveryReport::Summary() const
+{
+    char text[256];
+    snprintf(text, sizeof(text), "cache %d, saved %d, mDNS %d, NetBIOS %d, WS-Discovery %d, ARP table %d, %s %d",
+        cached, saved, mdns, netbios, wsd, neighbors, sweepRan ? "sweep" : "no sweep", swept);
+    return text;
+}
+
+DiscoveryReport Discover(const std::vector<Network>& networks, const std::vector<std::string>& extra, Sweep sweep,
+    int64_t sweepEvery, std::atomic<bool>& cancel, const FoundServer& found, const Progress& progress)
+{
+    DiscoveryReport report;
+    std::string path = DiscoveryCachePath();
+    DiscoveryCache cache = LoadDiscoveryCache(path);
+    std::mutex lock;
+    std::map<std::string, std::string> servers; // address -> name, all found in this pass
+    std::set<std::string> tried;
+    auto Learn = [&](const std::string& address, const std::string& name) {
+        if (name.empty())
+            return;
+        std::string lower = Lower(name);
+        std::lock_guard<std::mutex> l(namesLock);
+        addresses[lower] = address;
+        // Pinned like HostName pins it: only a name announced over mDNS.
+        if (lower.size() > 6 && lower.compare(lower.size() - 6, 6, ".local") == 0)
+            names[address] = name;
+    };
+    auto add = [&](const std::string& address, const std::string& name, const char* how, int& count) {
+        // Called one at a time (ProbeAll serializes).
+        if (servers.count(address)) {
+            if (servers[address].empty())
+                servers[address] = name;
+            return;
+        }
+        servers[address] = name;
+        ++count;
+        Learn(address, name);
+        try {
+            found(address, name, how);
+        } catch (...) {
+        }
+    };
+    // 1. Servers seen before on these networks, and saved servers: one probe each.
+    std::map<std::string, std::string> cachedNames;
+    std::vector<std::string> first;
+    for (auto& s : cache.servers) {
+        uint32_t ip;
+        if (ParseIP(s.address, ip) && OnNetworks(networks, ip) && tried.insert(s.address).second) {
+            first.push_back(s.address);
+            cachedNames[s.address] = s.name;
+        }
+    }
+    for (auto& host : extra) {
+        if (cancel)
+            break;
+        std::string address = ResolveHost(host);
+        uint32_t ip;
+        if (ParseIP(address, ip)) {
+            if (tried.insert(address).second)
+                first.push_back(address);
+        }
+    }
+    try {
+        ProbeAll(first, 4, cancel, [&](const std::string& a) {
+            if (cachedNames.count(a))
+                add(a, cachedNames[a], "cache", report.cached);
+            else
+                add(a, "", "saved", report.saved);
+        });
+    } catch (...) {
+    }
+    // 2. Asked of the network at once, about two seconds in all.
+    std::vector<Announced> mdns;
+    std::vector<std::string> netbios, wsd;
+    std::set<uint32_t> neighbors;
+    if (!cancel && !networks.empty()) {
+        std::vector<std::thread> asks;
+        auto ask = [&](std::function<void()> f) {
+            try {
+                asks.emplace_back(f);
+            } catch (...) {
+                f();
+            }
+        };
+        ask([&] { mdns = BrowseMulticastDNS(2000); });
+        ask([&] { netbios = BroadcastNetBIOS(networks, 2000); });
+        ask([&] { wsd = ProbeWSDiscovery(2000); });
+        for (auto& t : asks)
+            t.join();
+        ArpTable(&neighbors, nullptr);
+    }
+    std::map<std::string, std::pair<std::string, const char*>> candidates; // address -> name, method
+    auto candidate = [&](const std::string& address, const std::string& name, const char* how) {
+        uint32_t ip;
+        if (!ParseIP(address, ip) || !OnNetworks(networks, ip))
+            return;
+        if (servers.count(address)) {
+            if (servers[address].empty() && !name.empty()) {
+                servers[address] = name; // a name for a server found above
+                Learn(address, name);
+            }
+            return;
+        }
+        if (!candidates.count(address))
+            candidates[address] = { name, how };
+        else if (candidates[address].first.empty())
+            candidates[address].first = name;
+    };
+    for (auto& a : mdns)
+        candidate(a.address, a.name, "mdns");
+    for (auto& a : netbios)
+        candidate(a, "", "netbios");
+    for (auto& a : wsd)
+        candidate(a, "", "wsd");
+    for (auto a : neighbors)
+        candidate(IP(a), "", "arp");
+    std::vector<std::string> second;
+    for (auto& c : candidates)
+        if (tried.insert(c.first).second) // else probed above, and it did not answer
+            second.push_back(c.first);
+    try {
+        ProbeAll(second, 4, cancel, [&](const std::string& a) {
+            auto& c = candidates[a];
+            std::string how = c.second;
+            int& count = how == "mdns" ? report.mdns
+                : how == "netbios"     ? report.netbios
+                : how == "wsd"         ? report.wsd
+                                       : report.neighbors;
+            add(a, c.first, c.second, count);
+        });
+    } catch (...) {
+    }
+    // 3. The whole network: when asked, or when nothing at all was found and
+    // the network was not swept lately.
+    int64_t now = Now();
+    bool run = sweep == Sweep::Always;
+    if (sweep == Sweep::IfNothing && servers.empty() && !networks.empty()) {
+        run = true;
+        if (sweepEvery > 0)
+            for (auto& n : networks)
+                for (auto& s : cache.sweeps)
+                    if (s.first == n.label && now - s.second >= 0 && now - s.second < sweepEvery)
+                        run = false;
+    }
+    if (run && !cancel && !networks.empty()) {
+        report.sweepRan = true;
+        try {
+            Scan(networks, cancel, [&](const std::string& a) {
+                std::string name = cachedNames.count(a) ? cachedNames[a] : std::string();
+                add(a, name, "sweep", report.swept);
+            }, progress ? progress : Progress([](uint64_t, uint64_t) { }));
+        } catch (...) {
+        }
+    }
+    // Names for the cache: those the methods gave, else what HostName finds.
+    for (auto& s : servers)
+        if (s.second.empty() && !cancel) {
+            std::string name = HostName(s.first);
+            if (name != s.first)
+                s.second = name;
+        }
+    // Saved again, merged with what another R SMB program may have written meanwhile.
+    DiscoveryCache fresh = LoadDiscoveryCache(path);
+    std::map<std::string, KnownServer> merged;
+    for (auto& s : fresh.servers)
+        merged[s.address] = s;
+    for (auto& s : servers) {
+        auto& k = merged[s.first];
+        k.address = s.first;
+        if (!s.second.empty())
+            k.name = s.second;
+        k.seen = now;
+    }
+    DiscoveryCache out;
+    for (auto& m : merged)
+        if (now - m.second.seen < 60 * 24 * 3600) // forgotten after 60 days unseen
+            out.servers.push_back(m.second);
+    std::sort(out.servers.begin(), out.servers.end(),
+        [](const KnownServer& a, const KnownServer& b) { return a.seen > b.seen; });
+    if (out.servers.size() > 64)
+        out.servers.resize(64);
+    for (auto& s : fresh.sweeps) {
+        bool again = false;
+        if (report.sweepRan)
+            for (auto& n : networks)
+                again |= n.label == s.first;
+        if (!again && now - s.second < 60 * 24 * 3600)
+            out.sweeps.push_back(s);
+    }
+    if (report.sweepRan && !cancel)
+        for (auto& n : networks)
+            out.sweeps.push_back({ n.label, now });
+    SaveDiscoveryCache(path, out);
+    return report;
 }
 }

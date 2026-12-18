@@ -87,6 +87,16 @@ select the server, turn off **Connect at login and after network changes**
 and press **Save login**. Turning R SMB off there turns all of this off. What
 it did is written to `~/config/settings/RSMB-watch.log`.
 
+## Finding servers
+
+The servers R SMB has found before are remembered (in
+`~/config/settings/RSMB_servers`) and asked for directly at the next login.
+Then it listens for servers that announce themselves: Macs, Linux and NAS
+devices over Bonjour (mDNS), Windows PCs and Samba over NetBIOS and
+WS-Discovery. Only when none of that finds a server does it ask every
+address of the network, at most once a day, a few addresses at a time. To
+ask every address now, press **Scan whole network** in **Settings…**.
+
 ## Favorites
 
 To keep a share you use often one double-click away, open **Settings…** in
@@ -106,6 +116,8 @@ RSMB --mount           mount the R SMB volume (--unmount to remove it)
 RSMB --enable          turn R SMB on (--disable to turn it off)
 RSMB --help            all options
 RSMB --version         the installed version
+RSMB --find-servers    list the servers on this network and how each was found
+RSMB --scan-network    the same, asking every address of the network
 ```
 
 Without an option it opens the settings, or brings them to the front.
